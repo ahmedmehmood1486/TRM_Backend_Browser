@@ -20,6 +20,17 @@ def classify(url):
     except ValueError:
         return "other"
 
+def login_response_category(visible_text):
+    """Return only a fixed diagnostic label; never return the page's text."""
+    t=" ".join(visible_text.lower().split())
+    if re.search(r"\b(?:invalid|incorrect|wrong|bad)\s+(?:login|credentials|username|user name|password)|\b(?:username|user name|password|credentials|login)\b.{0,35}\b(?:invalid|incorrect|wrong|not recognized)\b|\b(?:login|sign[ -]?in)\s+failed\b", t):
+        return "credentials_rejected_or_login_failed"
+    if re.search(r"\b(?:account\b.{0,30}\b(?:locked|disabled|suspended)|too many (?:login |sign[ -]?in )?attempts|access denied|automated access (?:is )?(?:blocked|denied))\b", t):
+        return "account_or_access_restriction"
+    if re.search(r"\b(?:enter|provide|type)\b.{0,40}\b(?:verification|security|authentication|one[ -]time) code\b|\b(?:enter|provide|type)\b.{0,30}\botp\b|\b(?:verify|confirm) (?:that )?you are (?:a )?human\b|\b(?:complete|solve) (?:the |this )?captcha\b|\btwo[ -]factor authentication required\b|\bverification required\b", t):
+        return "additional_authentication_or_human_verification_required"
+    return None
+
 def invoice_evidence(before, after):
     if before==after: return None
     m=re.search(r"trade invoice\s+(?:created|generated)\s+successfully[^\r\n]{0,100}(?:\r?\n|\s)+(?:trade\s+)?invoice\s*(?:number|no\.?|#)\s*[:#]?\s*([A-Z0-9][A-Z0-9/-]{2,80})",after,re.I)
@@ -88,12 +99,49 @@ class BrowserManager:
         await p.bring_to_front()
         return await self.status()
 
+    async def login_outcome(self,p,timeout=25):
+        """Wait for the existing sign-in submission; never submit again."""
+        loop=asyncio.get_running_loop()
+        deadline=loop.time()+timeout
+        while True:
+            if p.is_closed():
+                p=await self.active_page()
+                if not p: raise ValueError("Open the TRM login page.")
+            k=await self.kind(p)
+            if k=="other":
+                raise ValueError("Unexpected sign-in destination. Inspect the visible browser.")
+            if k!="login":
+                self.page=p
+                return p,k
+            try:
+                # Read only to categorize the visible response. Never log its text.
+                visible_text=await p.locator("body").inner_text(timeout=1000)
+                category=login_response_category(visible_text)
+            except Exception:
+                category=None
+            if category is not None:
+                print("TRM sign-in response category:",category,flush=True)
+                raise ValueError("TRM still shows login. Complete any verification or sign in manually.")
+            if loop.time()>=deadline:
+                print("TRM sign-in response category: login_not_completed_within_25_seconds",flush=True)
+                raise ValueError("TRM still shows login. Complete any verification or sign in manually.")
+            await asyncio.sleep(min(1,max(0,deadline-loop.time())))
+
+    async def wait_purchase_ready(self,timeout=15):
+        loop=asyncio.get_running_loop()
+        deadline=loop.time()+timeout
+        while True:
+            result=await self.status()
+            if result.get("connected") or result.get("trmState")=="login_required" or loop.time()>=deadline:
+                return result
+            await asyncio.sleep(min(1,max(0,deadline-loop.time())))
+
     async def login(self,username,password):
         await self.start()
         p=await self.active_page()
         if not p: raise ValueError("Open the TRM login page.")
         k=await self.kind(p)
-        if k=="purchase": return await self.status()
+        if k=="purchase": return await self.wait_purchase_ready()
         if k!="login" or classify(p.url)=="other": raise ValueError("TRM login page not verified.")
         pw=p.locator('input[type="password"]:visible')
         if await pw.count()!=1: raise ValueError("TRM login form not recognized. Manual authentication is required.")
@@ -115,16 +163,14 @@ class BrowserManager:
             await pw.fill(password)
             if classify(p.url)=="other": raise ValueError()
             await submit.click(timeout=10000)
-            await p.wait_for_load_state("domcontentloaded",timeout=20000)
-            await asyncio.sleep(1)
         except Exception:
             # Do not expose Playwright logs containing credential field values.
             raise ValueError("Automatic sign-in could not complete. Inspect the TRM sign-in requirements.") from None
-        k=await self.kind(p)
-        if k=="login": raise ValueError("TRM still shows login. Complete any verification or sign in manually.")
-        if k=="other": raise ValueError("Unexpected sign-in destination. Inspect the visible browser.")
-        if k!="purchase": await p.goto(PURCHASE_URL,wait_until="domcontentloaded",timeout=45000)
-        return await self.status()
+        p,k=await self.login_outcome(p)
+        if k!="purchase":
+            try: await p.goto(PURCHASE_URL,wait_until="domcontentloaded",timeout=45000)
+            except Exception: raise ValueError("TRM page could not load. Check internet and TRM availability, then check TRM availability.") from None
+        return await self.wait_purchase_ready()
 
     async def purchase_page(self):
         p=await self.active_page()
