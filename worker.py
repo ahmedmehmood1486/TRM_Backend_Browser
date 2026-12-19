@@ -33,6 +33,30 @@ def safe_message(error,env):
         if v: s=s.replace(v,"[redacted]")
     return s[:500]
 
+# Only explicitly authored login errors may be printed. Never print raw Playwright
+# exceptions, page content, URLs, cookies, credentials, or request headers.
+_LOGIN_DIAGNOSTICS = frozenset({
+    "TRM credentials not configured.",
+    "TRM purchase order was not recognized. Login still needs verification.",
+    "Could not launch browser. Run python -m playwright install chromium and close other processes using the profile.",
+    "TRM page could not load. Check internet and TRM availability, then check TRM availability.",
+    "Open the TRM login page.",
+    "TRM login page not verified.",
+    "TRM login form not recognized. Manual authentication is required.",
+    "TRM form destination or username field not verified. Manual authentication is required.",
+    "Sign-in button not uniquely recognized. Manual authentication is required.",
+    "Automatic sign-in could not complete. Inspect the TRM sign-in requirements.",
+    "TRM still shows login. Complete any verification or sign in manually.",
+    "Unexpected sign-in destination. Inspect the visible browser.",
+})
+
+_LOGIN_STATES = frozenset({"browser_closed", "no_trm_tab", "purchase_ready", "purchase_loading_or_unrecognized", "login_required", "trm_other_page"})
+
+def login_failure_detail(error):
+    if isinstance(error, ValueError) and str(error) in _LOGIN_DIAGNOSTICS:
+        return str(error)
+    return "Unexpected login/browser error; raw diagnostic withheld for credential safety."
+
 def result_preview(p):
     return dict(public_preview(p),fingerprint=p["fingerprint"],engine="python-v1")
 
@@ -85,14 +109,20 @@ async def main():
             try:
                 user,password=env.get("TRM_USERNAME"),env.get("TRM_PASSWORD")
                 if not user or not password: raise ValueError("TRM credentials not configured.")
+                print("Supabase worker heartbeat accepted. Starting TRM login check.", flush=True)
                 status=await b.login(user,password)
-                if not status.get("connected"): raise ValueError("TRM purchase order was not recognized. Login still needs verification.")
-                await q.heartbeat("authenticated",enabled)
-                print("TRM purchase-order connection verified.")
+                if not status.get("connected"):
+                    state=status.get("trmState")
+                    print("TRM browser state:", state if isinstance(state,str) and state in _LOGIN_STATES else "unknown", flush=True)
+                    raise ValueError("TRM purchase order was not recognized. Login still needs verification.")
             except Exception as e:
+                detail=login_failure_detail(e)
+                print("TRM login diagnostic:", detail, file=sys.stderr, flush=True)
                 await q.heartbeat("login_failed",enabled)
-                if job: await q.finish(job,"needs_review" if job["phase"]=="post" else "failed",safe_message(e,env))
-                raise RuntimeError("TRM connection failed. Check credentials, website availability, or manual authentication requirements.") from None
+                if job: await q.finish(job,"needs_review" if job["phase"]=="post" else "failed",detail)
+                raise RuntimeError("TRM connection failed: " + detail) from None
+            await q.heartbeat("authenticated",enabled)
+            print("TRM purchase-order connection verified.")
             # Drain several queued requests. A separate run can handle any remainder.
             if mode=="process":
                 for i in range(4):
