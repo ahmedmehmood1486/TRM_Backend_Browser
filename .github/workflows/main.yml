@@ -1,0 +1,56 @@
+name: TRM Python Backend
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  backend-test:
+
+    name: Test TRM Python Backend
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 15
+
+    steps:
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Upgrade Pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install Dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Install Playwright Chromium
+        run: python -m playwright install --with-deps chromium
+
+      - name: Validate Python Files
+        run: |
+          python -m compileall main.py
+          python -m compileall trm_browser.py
+          python -m compileall invoice_matcher.py
+          python -m compileall credentials.py
+
+      - name: Run Backend Tests
+        env:
+          TRM_ENABLE_POSTING: 'false'
+        run: python -m unittest discover -s tests -v
