@@ -193,16 +193,38 @@ class BrowserManager:
                 await p.evaluate("({supplier,branch})=>TRMWorkerAdapter.fetch(supplier,branch)",args)
             except Exception as e:
                 if not re.search(r"context was destroyed|navigation",str(e),re.I):
-                    raise ValueError("Automatic supplier fetch not recognized. The exact supplier/branch control requires live verification.") from None
-        last=""
-        for _ in range(15 if mode=="fetch" else 1):
+                    messages = (
+                        "Empty supplier.", "Supplier form missing or ambiguous.",
+                        "Unexpected purchase filter form.", "Branch selector not recognized.",
+                        "Multiple Fetch Purchases buttons.", "Fetch Purchases button unavailable.",
+                        "Selected supplier changed.", "Selected branch changed.",
+                        "Unexpected fetch button destination.", "Purchase table already present before fetch.",
+                    ) + tuple(label + suffix for label in ("Supplier","Branch") for suffix in (
+                        " has duplicate exact matches.", " has an invalid or duplicate ID.",
+                        " exact option unavailable or disabled."))
+                    detail=next((x for x in messages if x in str(e)), "Check the TRM purchase form controls.")
+                    raise ValueError("TRM fetch stopped. "+detail) from None
+        last="TRM table unavailable."
+        previous=None
+        for attempt in range(25 if mode=="fetch" else 1):
+            if attempt:
+                await asyncio.sleep(1)
             try:
                 await p.wait_for_load_state("domcontentloaded",timeout=5000)
                 await self.attach(p)
-                return await p.evaluate("({supplier,branch})=>TRMWorkerAdapter.snapshot(supplier,branch)",args)
+                current=await p.evaluate("({supplier,branch})=>TRMWorkerAdapter.snapshot(supplier,branch)",args)
+                if mode!="fetch" or (current.get("signature") and current==previous):
+                    return current
+                previous=current
+                last="Purchase rows still changing."
             except Exception as e:
-                last=str(e).splitlines()[0][:250]
-                if mode=="fetch": await asyncio.sleep(1.2)
+                previous=None
+                reasons=("TRM appears to paginate results","TRM supplier could not be verified",
+                         "The selected supplier differs from the fetched purchase list",
+                         "TRM branch does not match","TRM contains an unreadable amount",
+                         "Purchase rows not found","No visible selectable closings found",
+                         "Clear the Highlight Folder filter","TRM has hidden selected closing records")
+                last=next((x+"." for x in reasons if x in str(e)),"Purchase page or controls unavailable.")
         raise ValueError("TRM table not verified. "+last)
 
     async def prepare(self,r,pv):
