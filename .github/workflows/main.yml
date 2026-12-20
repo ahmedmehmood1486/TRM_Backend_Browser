@@ -1,0 +1,54 @@
+name: SPMS TRM Vault Worker
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "health = check both logins; process = handle queue"
+        type: choice
+        options:
+          - health
+          - process
+        default: health
+        required: true
+  schedule:
+    # Four times per hour, offset from the top of the hour.
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: spms-trm-python-worker
+  cancel-in-progress: false
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Sign in to SPMS and check queue
+        id: poll
+        env:
+          TRM_MODE: ${{ inputs.mode || 'process' }}
+          SPMS_EMAIL: ${{ vars.SPMS_EMAIL }}
+          SPMS_PASSWORD: ${{ secrets.SPMS_PASSWORD }}
+        run: python check_queue.py
+      - name: Install dependencies
+        if: steps.poll.outputs.needs_browser == 'true'
+        run: python -m pip install -r requirements.txt
+      - name: Install Chromium
+        if: steps.poll.outputs.needs_browser == 'true'
+        run: python -m playwright install --with-deps chromium
+      - name: Run offline tests
+        if: steps.poll.outputs.needs_browser == 'true'
+        run: python -m unittest discover -s tests -v
+      - name: Run headless TRM worker
+        if: steps.poll.outputs.needs_browser == 'true'
+        env:
+          TRM_MODE: ${{ inputs.mode || 'process' }}
+          SPMS_EMAIL: ${{ vars.SPMS_EMAIL }}
+          SPMS_PASSWORD: ${{ secrets.SPMS_PASSWORD }}
+        run: python worker.py
