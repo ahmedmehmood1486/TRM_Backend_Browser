@@ -15,11 +15,12 @@ function inputBy(placeholder,label){
  const a=[...document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"])')].filter(e=>vis(e)&&!e.disabled&&norm(e.placeholder)===norm(placeholder));if(a.length===1)return a[0];const labels=[...document.querySelectorAll('label')].filter(e=>vis(e)&&norm(e.textContent)===norm(label));if(labels.length===1){const l=labels[0],el=l.control||l.parentElement.querySelector('input:not([type="hidden"])');if(vis(el)&&!el.disabled)return el;}err('Could not uniquely identify TRM '+label+' field.');
 }
 function fieldFor(label){const labels=[...document.querySelectorAll('label')].filter(e=>vis(e)&&norm(e.textContent)===norm(label));if(labels.length===1)return labels[0].control||labels[0].parentElement.querySelector('select,input,[role="combobox"],.select2-selection');return null}
-function supplierName(){
- const el=fieldFor('Choose Supplier');if(el?.tagName==='SELECT')return txt(el.selectedOptions[0]);if(el?.value)return E.tidy(el.value);if(el&&vis(el))return txt(el);
- const sels=[...document.querySelectorAll('select')].filter(e=>e.options.length>2&&[...e.options].some(o=>norm(o.textContent)==='HIJAZ WAY TRANSPORT'));if(sels.length===1)return txt(sels[0].selectedOptions[0]);
- const matches=[...document.querySelectorAll('.select2-selection__rendered')].filter(vis);if(matches.length===1)return E.tidy(matches[0].title||txt(matches[0]));return '';
+const supplierSelector='form#fetch-sales-form select[name="supplier_id"]';
+function supplierField(){
+ const fields=[...document.querySelectorAll(supplierSelector)];
+ return fields.length===1 ? fields[0] : null;
 }
+function supplierName(){return txt(supplierField()?.selectedOptions[0]);}
 function branchName(){const el=fieldFor('Branch');if(el?.tagName==='SELECT')return txt(el.selectedOptions[0]);return el?.value||txt(el)}
 function read(){
  if(TRMConnection.classify(location.href)!=='purchase')err('Open the TRM Purchase Order page first.');
@@ -27,7 +28,7 @@ function read(){
  for(const t of tables){for(const tr of [...t.querySelectorAll('thead tr,tr')]){if(!vis(tr))continue;const names=[...tr.cells].map(c=>norm(txt(c)));const fi=names.indexOf('FOLDER'),ai=names.indexOf('AMOUNT'),si=names.indexOf('SERVICE');if(fi>=0&&ai>=0&&si>=0){table=t;header=tr;cols={fi,ai,si,ri:names.indexOf('REFERENCE')};break}}if(table)break}
  if(!table)err('Purchase rows not found. Choose the supplier and click Fetch Purchases in TRM before scanning.');
  // Narrow scan to active table rows with a selectable closing.
- const rows=[];let index=0;for(const tr of [...table.rows]){if(tr===header||!vis(tr))continue;const check=tr.querySelector('input[type="checkbox"]');if(!check||check.disabled||!vis(check)&&!vis(check.closest('label')||check.parentElement))continue;const cells=[...tr.cells];if(cells.length<=Math.max(cols.ai,cols.fi,cols.si))continue;
+ const rows=[];let index=0;for(const tr of [...table.rows]){if(tr===header||!vis(tr)||tr.closest("thead"))continue;const check=tr.querySelector('input[type="checkbox"]');if(!check||check.disabled||!vis(check)&&!vis(check.closest('label')||check.parentElement))continue;const cells=[...tr.cells];if(cells.length<=Math.max(cols.ai,cols.fi,cols.si))continue;
  const folder=txt(cells[cols.fi]),amountText=E.tidy(cells[cols.ai].querySelector('input')?.value??txt(cells[cols.ai]));if(!folder)continue;let amount;try{amount=E.money(amountText,{allowNegative:true})}catch(e){err('TRM contains an unreadable amount in folder '+folder+': '+amountText)}
  const reference=cols.ri>=0?txt(cells[cols.ri]):'',service=txt(cells[cols.si]);let stable=check.getAttribute('value');if(!stable||stable==='on')stable=check.id||'';const key=JSON.stringify([folder,amount,reference,service,stable,index++]);rows.push({id:key,folder,amount,reference,service,selected:check.checked,check});
  }
@@ -39,7 +40,7 @@ function read(){
 }
 const publicSnapshot=s=>({supplier:s.supplier,branch:s.branch,rows:s.rows.map(({check,...x})=>x),signature:s.signature,url:s.url});
 function setInput(el,value){if(el.readOnly){if(el.value!==value)err('TRM field is read-only and does not match expected value');return}const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;setter.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))}
-function verifySupplier(s,name,branch){const native=fieldFor('Choose Supplier');const fetchedId=new URL(location.href).searchParams.get('supplier_id');if(native?.tagName==='SELECT'&&fetchedId&&String(native.value)!==fetchedId)err('The selected supplier differs from the fetched purchase list. Click Fetch Purchases again.');if(!s.supplier||norm(s.supplier)!==norm(name))err('TRM supplier could not be verified. Expected "'+name+'"; read "'+s.supplier+'". Select the exact supplier and Fetch Purchases.');if(branch&&norm(s.branch)!==norm(branch))err('TRM branch does not match the requested branch.');}
+function verifySupplier(s,name,branch){const native=supplierField();const fetchedId=new URL(location.href).searchParams.get('supplier_id');if(!native||!fetchedId||new URL(location.href).searchParams.getAll('supplier_id').length!==1||String(native.value)!==fetchedId)err('The selected supplier differs from the fetched purchase list. Click Fetch Purchases again.');if(!s.supplier||norm(s.supplier)!==norm(name))err('TRM supplier could not be verified. Expected "'+name+'"; read "'+s.supplier+'". Select the exact supplier and Fetch Purchases.');if(branch&&norm(s.branch)!==norm(branch))err('TRM branch does not match the requested branch.');}
 function verifyPrepared(p){
  const s=read();verifySupplier(s,p.supplier,p.branch);if(s.signature!==p.signature)err('TRM row list changed. Scan and match again.');const actual=s.rows.filter(r=>r.selected);if(JSON.stringify(actual.map(r=>r.id).sort())!==JSON.stringify([...p.ids].sort()))err('TRM selected closing rows changed. Prepare again.');
  const total=actual.reduce((v,r)=>v+r.amount,0);if(total!==p.total)err('Selected rows do not equal invoice total.');
@@ -55,21 +56,63 @@ async function prepare(p){
  // TRM may populate FULL AMOUNT from checkbox changes; never override a conflicting amount.
  await new Promise(r=>setTimeout(r,250));const freshFull=inputBy('Amount','FULL AMOUNT');if(!E.tidy(freshFull.value))setInput(freshFull,E.fmt(p.total));if(E.money(freshFull.value)!==p.total)err('TRM calculated FULL AMOUNT differently. Review the checked rows.');setInput(inputBy('Enter Reference','REFERENCE'),p.reference);const result=verifyPrepared(p);prepared={...p};return result;
 }
-function fetchPurchases(supplier){
- const native=[...document.querySelectorAll('select')].filter(el=>[...el.options].some(o=>norm(o.textContent)===norm(supplier)));
- if(native.length!==1)err('Supplier uses an unsupported custom dropdown. In TRM, choose the supplier and click Fetch Purchases manually.');
- const select=native[0],opts=[...select.options].filter(o=>norm(o.textContent)===norm(supplier));if(opts.length!==1)err('Supplier is not unique. Choose it manually.');if(select.disabled)err('Supplier control is disabled.');
- select.value=opts[0].value;select.dispatchEvent(new Event('change',{bubbles:true}));if(norm(supplierName())!==norm(supplier))err('Supplier not verified. Select and fetch manually.');button('Fetch Purchases').click();return {message:'Fetch requested; wait for the TRM purchase table to load, then scan.'}
-}
-function fetchExact(supplier,branch){
- const select=[...document.querySelectorAll('select')].filter(el=>[...el.options].some(o=>norm(o.textContent)===norm(supplier)));
- if(select.length!==1)err('Exact supplier dropdown not uniquely recognized.');
- const opts=[...select[0].options].filter(o=>norm(o.textContent)===norm(supplier));
- if(opts.length!==1||select[0].disabled)err('Exact supplier is ambiguous or disabled.');
- select[0].value=opts[0].value;select[0].dispatchEvent(new Event('change',{bubbles:true}));
- if(norm(supplierName())!==norm(supplier))err('Supplier could not be verified.');
- if(branch){const b=fieldFor('Branch');if(b?.tagName!=='SELECT')err('Branch selector not recognized.');const opts=[...b.options].filter(o=>norm(o.textContent)===norm(branch));if(opts.length!==1||b.disabled)err('Branch selection not unique.');b.value=opts[0].value;b.dispatchEvent(new Event('change',{bubbles:true}));if(norm(branchName())!==norm(branch))err('Branch could not be verified.');}
- button('Fetch Purchases').click();
+// Only the GET filter form is eligible. No purchase or invoice controls here.
+async function fetchExact(supplier,branch){
+ const deadline=Date.now()+15000;
+ async function waitFor(probe,message){
+   do {
+     const value=probe();
+     if(value)return value;
+     await new Promise(resolve=>setTimeout(resolve,200));
+   } while(Date.now()<deadline);
+   err(message);
+ }
+ if(!norm(supplier))err('Empty supplier.');
+ const s=await waitFor(()=>supplierField(),'Supplier form missing or ambiguous.');
+ const form=s.form;
+ function validateForm(){
+   if(!form || form.id!=='fetch-sales-form' || s!==supplierField() ||
+      form.method.toLowerCase()!=='get' || new URL(form.action,location.href).origin!==location.origin ||
+      TRMConnection.classify(new URL(form.action,location.href).href)!=='purchase')
+     err('Unexpected purchase filter form.');
+ }
+ validateForm();
+ async function choose(field,name,label){
+   const option=await waitFor(()=>{
+     const options=[...field.options].filter(o=>norm(o.textContent)===norm(name));
+     if(options.length>1)err(label+' has duplicate exact matches.');
+     const o=options[0];
+     if(!o||field.disabled||o.disabled||o.closest('optgroup[disabled]'))return null;
+     if(!o.value.trim()||[...field.options].filter(x=>x.value===o.value).length!==1)
+       err(label+' has an invalid or duplicate ID.');
+     return o;
+   },label+' exact option unavailable or disabled.');
+   field.value=option.value;
+   for(const event of ['input','change'])field.dispatchEvent(new Event(event,{bubbles:true}));
+   return option.value;
+ }
+ const id=await choose(s,supplier,'Supplier');
+ if(branch){
+   const b=await waitFor(()=>{
+     const el=fieldFor('Branch');
+     return el?.tagName==='SELECT'&&el.form===form?el:null;
+   },'Branch selector not recognized.');
+   await choose(b,branch,'Branch');
+ }
+ const fetchButton=await waitFor(()=>{
+   const buttons=[...form.querySelectorAll('button,input[type="button"],input[type="submit"],a[role="button"]')]
+     .filter(el=>vis(el)&&!el.disabled&&norm(el.tagName==='INPUT'?el.value:el.textContent)==='FETCH PURCHASES');
+   if(buttons.length>1)err('Multiple Fetch Purchases buttons.');
+   return buttons[0];
+ },'Fetch Purchases button unavailable.');
+ validateForm();
+ if(s.value!==id||norm(supplierName())!==norm(supplier))err('Selected supplier changed.');
+ if(branch&&norm(branchName())!==norm(branch))err('Selected branch changed.');
+ if(fetchButton.hasAttribute('formaction')||fetchButton.hasAttribute('formmethod')||
+    (fetchButton.form && fetchButton.form!==form))err('Unexpected fetch button destination.');
+ if([...document.querySelectorAll('table')].some(t=>vis(t)&&t.querySelector('input[type="checkbox"]')))
+   err('Purchase table already present before fetch.');
+ fetchButton.click();
  return true;
 }
 globalThis.TRMWorkerAdapter={
