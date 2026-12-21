@@ -1,0 +1,24 @@
+services:
+
+  - type: worker
+
+    name: spms-trm-worker
+
+    runtime: docker
+
+    plan: 0.5c-512mb
+
+    numInstances: 1
+
+    autoDeployTrigger: "off"
+
+    envVars:
+
+      - key: SPMS_EMAIL
+        sync: false
+
+      - key: SPMS_PASSWORD
+        sync: false
+
+      - key: SPMS_MODE
+        sync: false
