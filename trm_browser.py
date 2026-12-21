@@ -1,9 +1,11 @@
 """Async Playwright controller for a dedicated, persistent TRM browser."""
 import asyncio
+import json
 import os
 import re
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
+from invoice_matcher import money, norm
 
 PURCHASE_URL="https://travelresourcemanager.com/purchase-order"
 SCRIPTS=Path(__file__).parent/"browser_scripts"
@@ -31,10 +33,139 @@ def login_response_category(visible_text):
         return "additional_authentication_or_human_verification_required"
     return None
 
-def invoice_evidence(before, after):
-    if before==after: return None
-    m=re.search(r"trade invoice\s+(?:created|generated)\s+successfully[^\r\n]{0,100}(?:\r?\n|\s)+(?:trade\s+)?invoice\s*(?:number|no\.?|#)\s*[:#]?\s*([A-Z0-9][A-Z0-9/-]{2,80})",after,re.I)
-    return m.group(1) if m and m.group(0) not in before else None
+# Only accept explicitly labelled numbers next to a new success message.
+_SUCCESS = re.compile(
+    r"\b(?:(?:trade\s+)?invoice\s+(?:(?:has been|was|is)\s+)?"
+    r"(?:successfully\s+(?:created|generated|saved)|(?:generated|created|saved)\s+successfully)"
+    r"|successfully\s+(?:created|generated|saved)\s+(?:the\s+)?(?:trade\s+)?invoice)\b", re.I)
+_LABEL = re.compile(
+    r"\b(?:trade\s+)?(?:doc(?:ument)?\.?|invoice)\s*(?:number|no\.?|#)\s*[:#-]?\s*"
+    r"([A-Z0-9][A-Z0-9/-]{0,79})(?![A-Z0-9/-])", re.I)
+_FAILURE = re.compile(r"(?:invoice.{0,35}(?:failed|not created|not generated)|failed to (?:create|generate)|duplicate invoice|validation error|could not create)",re.I)
+
+def _valid_number(value):
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/-]{0,79}",value)
+                and re.search(r"[0-9]",value))
+
+def _receipt(before, text):
+    if not text or _FAILURE.search(text) or not _SUCCESS.search(text):
+        return False, set()
+    if _SUCCESS.search(before):
+        return False, set()
+    numbers = set()
+    for found in _SUCCESS.finditer(text):
+        nearby = text[found.end():found.end()+140]
+        for number in _LABEL.findall(nearby):
+            if _valid_number(number):
+                numbers.add(number)
+    return True, numbers
+
+def invoice_evidence(before,after):
+    _, values = _receipt(before,after)
+    return next(iter(values)) if len(values)==1 else None
+
+def _json_creation(data, checked):
+    if not isinstance(data,dict):
+        return False, set()
+    msg = str(data.get("message") or "")
+    if data.get("success") is False or data.get("error") or _FAILURE.search(msg):
+        raise ValueError("Rejected TRM response")
+    ok, numbers = _receipt("",msg)
+    positive = ok or data.get("success") is True or data.get("status") == "success"
+    if not positive:
+        return False, set()
+    for item in (data, data.get("data"), data.get("invoice")):
+        if not isinstance(item,dict):
+            continue
+        for key, value in item.items():
+            field = key.lower().replace("_","")
+            if field in ("reference","invoicereference") and norm(value)!=norm(checked["reference"]):
+                raise ValueError("Reference mismatch")
+            if field in ("invoiceamount","fullamount") and money(str(value))!=checked["total"]:
+                raise ValueError("Amount mismatch")
+            if field in ("invoiceno","invoicenumber","documentno","documentnumber","docno","docnumber","tradeinvoiceno","tradeinvoicenumber"):
+                number = str(value).strip()
+                if not _valid_number(number):
+                    raise ValueError("Bad document field")
+                numbers.add(number)
+    return ok or bool(numbers), numbers
+
+def _matches_post(req, checked):
+    # Do not log request contents, headers, page text or credentials.
+    raw = req.post_data or ""
+    ref = norm(checked["reference"])
+    if not ref:
+        return False
+    try:
+        fields = json.loads(raw)
+    except ValueError:
+        fields = None
+    if isinstance(fields,dict):
+        return any(norm(v)==ref for v in fields.values() if isinstance(v,str))
+    if "Content-Disposition: form-data" in raw:
+        return any(norm(line)==ref for line in raw.splitlines())
+    return any(norm(v)==ref for values in parse_qs(raw).values() for v in values)
+
+# Read-only document lookup. The supplier balance in the option label is
+# unrelated to the new invoice amount. Never fill or submit payment fields.
+_DOCUMENTS = r"""() => {
+ const visible = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
+ const clean = s => s.trim().replace(/\s+/g,' ').toUpperCase().replace(/\.$/,'');
+ const selects = [...document.querySelectorAll('select[name="supplier_id"],select#supplierList,select#suplierList')];
+ if(selects.length !== 1 || selects[0].selectedOptions.length !== 1 ||
+    document.querySelector('input[type=password],.pagination,.dataTables_paginate,.dt-paging,[aria-busy=true]') ||
+    new URL(location.href).searchParams.has('page')) return null;
+ const option = selects[0].selectedOptions[0];
+ const headers = ['DOCUMENT NO','INVOICE AMOUNT','PAID AMOUNT','BALANCE','AMOUNT TO PAY'];
+ const matches = [...document.querySelectorAll('table')].filter(visible).flatMap(t =>
+   [...t.rows].filter(r => r.cells.length === 5 &&
+      headers.every((h,i) => clean(r.cells[i].innerText) === h)));
+ if(matches.length !== 1 || !visible(matches[0])) return null;
+ const header = matches[0], table = header.closest('table');
+ const rows = [...table.rows].slice(header.rowIndex+1);
+ if(!rows.length || rows.some(r=>!visible(r))) return null;
+ const empty = rows.length===1 && rows[0].cells.length===1 &&
+    /^NO (?:TRADE )?(?:INVOICES|RECORDS|DATA)(?: FOUND| AVAILABLE)?$/.test(clean(rows[0].innerText));
+ if(!empty && rows.some(r=>r.cells.length!==5 || [...r.cells].some(c=>!visible(c)))) return null;
+ return {id:option.value, label:option.textContent, empty,
+         rows:empty ? [] : rows.map(r=>[...r.cells].slice(0,4).map(c=>c.innerText.trim()))};
+}"""
+
+def _supplier_id(url):
+    values = parse_qs(urlparse(url).query, keep_blank_values=True).get("supplier_id", [])
+    if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]*", values[0]):
+        raise ValueError("Supplier ID unavailable")
+    return values[0]
+
+def _documents(raw, supplier_id, supplier):
+    if not raw or raw["id"] != supplier_id:
+        raise ValueError("Supplier ID mismatch")
+    label = re.sub(r"\s*-\s*\(\s*-?[0-9,]+(?:\.\d{1,2})?\s*\)\s*$", "", raw["label"])
+    if norm(label) != norm(supplier) or not norm(supplier):
+        raise ValueError("Supplier name mismatch")
+    if not raw["rows"] and raw.get("empty") is not True:
+        raise ValueError("Incomplete invoice list")
+    docs = {}
+    for number, amount, paid, balance in raw["rows"]:
+        if not _valid_number(number) or number in docs:
+            raise ValueError("Invalid or duplicate document")
+        if any(not re.fullmatch(r"(?:GBP\s*|£\s*)?-?[0-9,]+(?:\.[0-9]{1,2})?", s)
+               for s in (amount, paid, balance)):
+            raise ValueError("Invalid GBP row")
+        docs[number] = tuple(money(v, allow_negative=True) for v in (amount, paid, balance))
+    return docs
+
+def _new_document(old, current, total):
+    if old == current:
+        return None
+    added = current.keys() - old.keys()
+    if len(added) != 1 or not old.items() <= current.items():
+        raise ValueError("Other invoice activity detected")
+    number = next(iter(added))
+    if total <= 0 or current[number] != (total, 0, total):
+        raise ValueError("New invoice does not match")
+    return number
+
 
 class BrowserManager:
     def __init__(self,directory,headless=True):
@@ -227,39 +358,167 @@ class BrowserManager:
                 last=next((x+"." for x in reasons if x in str(e)),"Purchase page or controls unavailable.")
         raise ValueError("TRM table not verified. "+last)
 
+    async def _read_documents(self, origin, sid, supplier):
+        tab = await self.context.new_page()
+        try:
+            async def read_only(route):
+                req = route.request
+                if req.method != "GET" or not req.url.startswith(origin + "/"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await tab.route("**/*", read_only)
+            url = origin + "/pay-invoice?supplier_id=" + sid
+            response = await tab.goto(url, wait_until="domcontentloaded", timeout=10000)
+            if not response or response.status != 200 or tab.url != url:
+                raise ValueError("Unexpected invoice list response")
+            raw = None
+            for _ in range(6):
+                raw = await tab.evaluate(_DOCUMENTS)
+                if raw:
+                    break
+                await asyncio.sleep(0.35)
+            if tab.url != url:
+                raise ValueError("Invoice list changed")
+            return _documents(raw, sid, supplier)
+        finally:
+            await tab.close()
+
     async def prepare(self,r,pv):
+        self._plan = None
         p=await self.purchase_page()
         await self.attach(p)
         data={k:r[k] for k in ("supplier","branch","date","reference")}
         data.update({k:pv[k] for k in ("ids","total","signature")})
-        return await p.evaluate("data=>TRMWorkerAdapter.prepare(data)",data)
+        checked = await p.evaluate("data=>TRMWorkerAdapter.prepare(data)",data)
+        origin = "https://" + urlparse(p.url).netloc
+        baseline = None
+        try:
+            sid = _supplier_id(p.url)
+            old = await self._read_documents(origin, sid, r["supplier"])
+            baseline = (sid, r["supplier"], old)
+            print("TRM document baseline captured (v3)",flush=True)
+        except Exception:
+            print("TRM document list unavailable. Only an explicit creation receipt can confirm this job.",flush=True)
+        self._plan = (p, origin, checked, baseline)
+        return checked
 
     async def verify(self):
         p=await self.purchase_page()
         return await p.evaluate("()=>TRMWorkerAdapter.verify()")
 
     async def create(self):
-        p=await self.purchase_page()
+        def stop(reason):
+            print("TRM document check stopped - " + reason, flush=True)
+            return {"status":"unknown","message":"Inspect TRM. Do not retry an uncertain attempt."}
+        plan = getattr(self, "_plan", None)
+        self._plan = None
+        if not plan:
+            return stop("no prepared selection")
+        p, origin, checked, baseline = plan
+        if p is not await self.purchase_page() or not p.url.startswith(origin+"/"):
+            return stop("purchase page changed")
+        if baseline and _supplier_id(p.url) != baseline[0]:
+            return stop("supplier changed")
         before=await p.locator("body").inner_text()
-        dialog_seen=False
+        dialog_seen = marker = False
+        responses = []
+        def console_event(message):
+            nonlocal marker
+            if message.text == "SPMS_TRM_VERIFIED_CONFIRM_V3":
+                marker = True
         async def dialog(d):
             nonlocal dialog_seen
             dialog_seen=True
             await d.dismiss()
-        p.on("dialog",dialog)
+        def posting_response(response):
+            try:
+                req=response.request
+                if (req.method=="POST" and response.url.startswith(origin+"/")
+                        and req.frame==p.main_frame and _matches_post(req,checked)):
+                    responses.append(response)
+            except Exception:
+                pass
+        events = {"dialog":dialog,"console":console_event,"response":posting_response}
+        for name,handler in events.items():
+            p.on(name,handler)
         try:
-            try: await p.evaluate("()=>TRMWorkerAdapter.clickCreate()")
-            except Exception: pass
-            for _ in range(10):
+            try:
+                confirmed=await p.evaluate("()=>TRMWorkerAdapter.clickCreate()")
+            except Exception:
+                # A redirect can destroy the page's JS context after the click.
+                # A marker alone never counts as a receipt. Never repeat the click.
+                confirmed=None
+            if confirmed is not None and confirmed != checked:
+                return stop("confirmation fields changed")
+            numbers=set()
+            success=False
+            candidate=None
+            handled=0
+            for attempt in range(10):
                 await asyncio.sleep(1)
-                if dialog_seen or classify(p.url)=="other" or p.is_closed(): break
-                try: body=await p.locator("body").inner_text(timeout=2000)
-                except Exception: continue
-                evidence=invoice_evidence(before,body)
-                if evidence: return {"status":"created","invoice":evidence}
-            return {"status":"unknown","message":"No verified invoice number detected. Inspect TRM. Do not retry an uncertain attempt."}
+                if dialog_seen or p.is_closed() or not p.url.startswith(origin+"/") or classify(p.url)=="login":
+                    return stop("unexpected browser destination or prompt")
+                if len(responses)>1:
+                    return stop("multiple matching submissions")
+                while handled<len(responses):
+                    response=responses[handled]
+                    handled+=1
+                    if response.status not in (200,201,202,204,302,303):
+                        return stop("TRM rejected the submission")
+                    if "json" in response.headers.get("content-type","").lower():
+                        try:
+                            data=await asyncio.wait_for(response.json(),timeout=4)
+                            ok, values=_json_creation(data,checked)
+                            success |= ok
+                            numbers.update(values)
+                        except Exception:
+                            return stop("conflicting or unreadable TRM response")
+                try:
+                    body=await p.locator("body").inner_text(timeout=2000)
+                except Exception:
+                    continue
+                if _FAILURE.search(body):
+                    return stop("TRM reported an error")
+                ok, values=_receipt(before,body)
+                success |= ok
+                numbers.update(values)
+                if len(numbers)>1 or (baseline and numbers.intersection(baseline[2])):
+                    return stop("conflicting or pre-existing document")
+                clicked = confirmed==checked or (marker and handled==1)
+                if not clicked:
+                    continue
+                if not baseline or attempt not in (0,2,4,6,8,9):
+                    continue
+                sid,supplier,old=baseline
+                try:
+                    current=await self._read_documents(origin,sid,supplier)
+                except Exception:
+                    print("TRM document list temporarily unavailable",flush=True)
+                    candidate=None
+                    continue
+                try:
+                    number=_new_document(old,current,checked["total"])
+                except ValueError:
+                    return stop("ambiguous supplier list or wrong amount")
+                if candidate and candidate!=number:
+                    return stop("document changed between reads")
+                if number and numbers and number not in numbers:
+                    return stop("receipt and document list disagree")
+                if (number and number==candidate and success and not dialog_seen
+                        and len(responses)==handled and handled<=1):
+                    print("TRM verified creation and two stable supplier list reads",flush=True)
+                    return {"status":"created","invoice":number}
+                candidate=number
+            if (len(numbers)==1 and success and not dialog_seen and len(responses)==handled
+                    and handled<=1 and (confirmed==checked or (marker and handled==1))
+                    and (not candidate or candidate in numbers)):
+                print("TRM verified explicit creation receipt",flush=True)
+                return {"status":"created","invoice":next(iter(numbers))}
+            return stop("no unique receipt or verified new document")
         finally:
-            p.remove_listener("dialog",dialog)
+            for name,handler in events.items():
+                p.remove_listener(name,handler)
 
     async def close(self):
         try:
