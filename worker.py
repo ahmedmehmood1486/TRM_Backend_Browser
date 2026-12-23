@@ -6,6 +6,7 @@ import tempfile
 import uuid
 from invoice_matcher import parse_request, preview, public_preview, fmt, MAX_AMOUNT
 from trm_browser import BrowserManager
+from queue_client import Queue
 from closing_scan import run_closing_scan
 
 def minor(v,positive=False):
@@ -102,38 +103,14 @@ async def main():
     env.update(TRM_USERNAME=settings["trm_username"], TRM_PASSWORD=settings["trm_password"])
     print("Worker settings and TRM Vault entries loaded. Posting enabled:", enabled)
     await q.heartbeat("polling",enabled)
-        job=await q.claim(enabled) if mode=="process" else None
-
+    job=await q.claim(enabled) if mode=="process" else None
     if mode=="process" and not job:
         await q.heartbeat("processing",enabled)
-
         try:
             await run_closing_scan(q,env,enabled)
         finally:
             await q.heartbeat("idle",enabled)
-
         return
-
-    with tempfile.TemporaryDirectory(prefix="trm-worker-") as work:
-        
-if mode == "process" and not job:
-
-    await q.heartbeat("processing", enabled)
-
-    try:
-
-        await run_closing_scan(
-            q,
-            env,
-            enabled
-        )
-
-    finally:
-
-        await q.heartbeat("idle", enabled)
-
-    return
-    
     with tempfile.TemporaryDirectory(prefix="trm-worker-") as work:
         b=BrowserManager(work,headless=True)
         try:
