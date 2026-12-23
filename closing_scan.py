@@ -13,6 +13,7 @@ ORIGIN = "https://travelresourcemanager.com"
 HOSTS = {"travelresourcemanager.com", "www.travelresourcemanager.com"}
 BASES = {"TL": "GBP", "BT": "GBP", "CA": "CAD", "ML": "USD"}
 CENT = Decimal("0.01")
+SCANNER_VERSION = "closing-scan-v3"
 
 # No field writes, button clicks or form submission. Only inspect the current DOM.
 READ_FOLDER = r"""(request) => {
@@ -31,6 +32,35 @@ READ_FOLDER = r"""(request) => {
       const a=controls(p); if(a.length===1)return value(a[0]); if(a.length>1)return null;
    }
    return null;
+ }
+ // The exact field was confirmed by the TRM folder diagnostic. A
+ // select may be visually hidden by a custom wrapper but still own the
+ // selected option; never use a search box or a hidden raw agent id.
+ function bookedBy(){
+    const a=[...document.querySelectorAll('select#salesAgent[name="f[booked_by]"]')];
+    if(a.length>1)return null;
+    if(a.length===0)return field('BOOKED BY');
+    const e=a[0], option=e.selectedOptions[0];
+    if(!option || !clean(e.value) || option.disabled)return null;
+    const label=clean(option.textContent);
+    if(!label || /^(?:select|choose)(?: an?)? (?:agent|user|salesperson|sales agent|booked by)$/i.test(label))return null;
+    return label;
+ }
+ // The balance is a SMALL label, not an input. Only accept a uniquely
+ // labelled text pair with no other field labels or numbers attached.
+ // If the page layout differs, return null rather than guess a balance.
+ function availableBalance(){
+    const labels=[...document.querySelectorAll('small.white-transparent')].filter(e=>
+      visible(e)&&norm(e.innerText).replace(/:$/,'').trim()==='AVAILABLE BALANCE');
+    if(labels.length>1)return null;
+    if(labels.length===0)return field('AVAILABLE BALANCE');
+    const amount=/^(?:(?:GBP|CAD|USD|£|\$)\s*)?(?:-?(?:\d{1,12}|\d{1,3}(?:,\d{3}){1,3})(?:\.\d{1,2})?|\((?:\d{1,12}|\d{1,3}(?:,\d{3}){1,3})(?:\.\d{1,2})?\))$/i;
+    let p=labels[0].parentElement;
+    for(let i=0;i<3&&p;i++,p=p.parentElement){
+      const m=clean(p.innerText).match(/^Available Balance\s*:?\s+(.+)$/i);
+      if(m&&amount.test(m[1]))return m[1];
+    }
+    return null;
  }
  const folder=field('FOLDER');
  if(folder!==request.folder || [...document.querySelectorAll('input[type=password]')].some(visible))
@@ -67,7 +97,7 @@ READ_FOLDER = r"""(request) => {
     const hdr=[...table.querySelectorAll('thead tr')].at(-1);
     if(!hdr)continue;
     const h=[...hdr.cells].map(c=>norm(c.innerText).replace(/\*/g,'').trim());
-    const supplier=column(h,/^SUPPLIER$/);
+    const supplier=column(h,/^(?:SUPPLIER|SUPLIER)$/);
     const total=column(h,/^TOTAL$/);
     if(supplier<0||total<0)continue;
     let section=null,reference=-1;
@@ -78,14 +108,18 @@ READ_FOLDER = r"""(request) => {
     else if(h.includes('DESCRIPTION')&&h.includes('QTY')){section='others';reference=h.indexOf('DESCRIPTION');}
     if(!section)continue;
     if(sections[section]){sections[section].ambiguous=true;continue;}
-    const s=sections[section]={locked:0,unlocked:0,matched_locked:[],matched_unlocked:0,ambiguous:false};
+    const s=sections[section]={locked:0,unlocked:0,matched_locked:[],matched_unlocked:0,matched_supplier_rows:0,matched_reference_rows:0,ambiguous:false};
     for(const row of [...table.querySelectorAll('tbody tr')].filter(visible)){
         const cells=[...row.cells];if(cells.length!==h.length){s.ambiguous=true;continue;}
         const sup=cellValue(cells[supplier]);if(!sup)continue;
         const locked=!!row.querySelector('.lockedEntry,.ti-lock-check,[title="Item is Closed and Locked"]');
         const unlocked=!locked&&!!row.querySelector('button.removeRow,button.bg-danger');
         if(locked)s.locked++;else if(unlocked)s.unlocked++;else{s.ambiguous=true;}
-        if(norm(sup)!==exactSupplier||!refMatch(cellValue(cells[reference]),section))continue;
+        const supplierMatches=norm(sup)===exactSupplier;
+        const referenceMatches=refMatch(cellValue(cells[reference]),section);
+        if(supplierMatches)s.matched_supplier_rows++;
+        if(referenceMatches)s.matched_reference_rows++;
+        if(!supplierMatches||!referenceMatches)continue;
         if(locked){
            const amount=cellValue(cells[total]);
            if(s.matched_locked.length<100)s.matched_locked.push(amount);
@@ -93,8 +127,8 @@ READ_FOLDER = r"""(request) => {
         }else if(unlocked)s.matched_unlocked++;else s.ambiguous=true;
     }
  }
- return {verified:true,prefix,booked_by:field('BOOKED BY'),
-   available_balance:field('AVAILABLE BALANCE'),
+ return {verified:true,prefix,booked_by:bookedBy(),
+   available_balance:availableBalance(),
    lead_pax_name:request.commission?field('LEAD PAX'):null,sections};
 }"""
 
@@ -148,7 +182,7 @@ def result_for(row, raw, repeated=False):
     for field in ("booked_by", "lead_pax_name"):
         if isinstance(raw.get(field), str) and raw[field]:
             result[field] = raw[field][:250]
-    details = {"folder_prefix": raw.get("prefix"), "target_in_base": expected_base(row, base),
+    details = {"scanner_version": SCANNER_VERSION, "folder_prefix": raw.get("prefix"), "target_in_base": expected_base(row, base),
                "historical_credit_notes_verified": False,
                "repeated_reference_in_batch": repeated, "service_sections": {}}
     try:
@@ -168,6 +202,8 @@ def result_for(row, raw, repeated=False):
             "unlocked_rows": section.get("unlocked"),
             "matched_locked_rows": len(section.get("matched_locked", [])),
             "matched_unlocked_rows": section.get("matched_unlocked"),
+            "matched_supplier_rows": section.get("matched_supplier_rows"),
+            "matched_reference_rows": section.get("matched_reference_rows"),
             "observed_matched_locked_buying": total,
             "ambiguous_structure": bool(section.get("ambiguous"))
         }
@@ -221,6 +257,7 @@ async def inspect(page, row, job):
 
 
 async def run_closing_scan(queue, env, invoice_posting_enabled):
+    print(f"TRM closing scanner version: {SCANNER_VERSION}", flush=True)
     job = await queue.call("spms_trm_closing_worker_claim")
     if job is None:
         print("No eligible closing scan.", flush=True)
@@ -271,7 +308,7 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                         r.pop("details", None)
                         r["message"] = "Diagnostic too large; use a smaller batch."
                 await finish(queue, job, "needs_review",
-                             "Read-only folder diagnostics returned; no TRM posting performed.", results)
+                             f"{SCANNER_VERSION}: Read-only folder diagnostics returned; no TRM posting performed.", results)
                 print("Closing scan finished; review required.", flush=True)
             finally:
                 if browser:
