@@ -13,7 +13,7 @@ ORIGIN = "https://travelresourcemanager.com"
 HOSTS = {"travelresourcemanager.com", "www.travelresourcemanager.com"}
 BASES = {"TL": "GBP", "BT": "GBP", "CA": "CAD", "ML": "USD"}
 CENT = Decimal("0.01")
-SCANNER_VERSION = "closing-scan-v3"
+SCANNER_VERSION = "closing-scan-v4"
 
 # No field writes, button clicks or form submission. Only inspect the current DOM.
 READ_FOLDER = r"""(request) => {
@@ -33,18 +33,39 @@ READ_FOLDER = r"""(request) => {
    }
    return null;
  }
- // The exact field was confirmed by the TRM folder diagnostic. A
- // select may be visually hidden by a custom wrapper but still own the
- // selected option; never use a search box or a hidden raw agent id.
+ // In both tested TRM folders, #seletcedUser holds the selected
+ // internal option value, not the human-readable name. Resolve it
+ // only against the options in the actual Booked By dropdown.
+ // Never persist the raw internal value or invent a salesperson.
  function bookedBy(){
     const a=[...document.querySelectorAll('select#salesAgent[name="f[booked_by]"]')];
-    if(a.length>1)return null;
-    if(a.length===0)return field('BOOKED BY');
-    const e=a[0], option=e.selectedOptions[0];
-    if(!option || !clean(e.value) || option.disabled)return null;
-    const label=clean(option.textContent);
-    if(!label || /^(?:select|choose)(?: an?)? (?:agent|user|salesperson|sales agent|booked by)$/i.test(label))return null;
-    return label;
+    const h=[...document.querySelectorAll('input#seletcedUser')];
+    const diag={select_found:a.length===1,hidden_field_found:h.length===1,
+      hidden_value_present:h.length===1&&!!clean(h[0].value),
+      options_loaded:a.length===1?a[0].options.length:0,
+      hidden_option_matches:0,selected_value_present:false,
+      selected_matches_hidden:false,status:'unresolved'};
+    const done=(name,status)=>({name,diagnostic:{...diag,status}});
+    const label=o=>{
+      const t=clean(o?.textContent);
+      return t&&/[A-Za-z]/.test(t)&&
+       !/^(?:please\s+)?(?:select|choose)\b|^(?:none|n\/a|not selected)$/i.test(t)?t:null;
+    };
+    if(a.length!==1||h.length>1)return done(null,'control_missing_or_ambiguous');
+    const e=a[0], hidden=h.length===1?clean(h[0].value):'';
+    const selected=e.selectedOptions[0], chosen=clean(e.value), chosenLabel=label(selected);
+    diag.selected_value_present=!!chosen;
+    diag.selected_matches_hidden=!!hidden&&chosen===hidden;
+    const matches=hidden?[...e.options].filter(o=>clean(o.value)===hidden):[];
+    diag.hidden_option_matches=matches.length;
+    if(matches.length>1)return done(null,'ambiguous_hidden_option');
+    if(hidden&&chosen&&chosenLabel&&chosen!==hidden)
+      return done(null,'selected_hidden_conflict');
+    if(matches.length===1&&label(matches[0]))
+      return done(label(matches[0]),'matched_hidden_option');
+    if(!hidden&&chosen&&chosenLabel&&!selected.disabled)
+      return done(chosenLabel,'selected_option');
+    return done(null,hidden?'hidden_option_not_loaded':'selected_option_not_loaded');
  }
  // The balance is a SMALL label, not an input. Only accept a uniquely
  // labelled text pair with no other field labels or numbers attached.
@@ -108,7 +129,7 @@ READ_FOLDER = r"""(request) => {
     else if(h.includes('DESCRIPTION')&&h.includes('QTY')){section='others';reference=h.indexOf('DESCRIPTION');}
     if(!section)continue;
     if(sections[section]){sections[section].ambiguous=true;continue;}
-    const s=sections[section]={locked:0,unlocked:0,matched_locked:[],matched_unlocked:0,matched_supplier_rows:0,matched_reference_rows:0,ambiguous:false};
+    const s=sections[section]={locked:0,unlocked:0,matched_locked:[],matched_unlocked:0,matched_supplier_rows:0,matched_reference_rows:0,reference_supplier_names:[],reference_supplier_names_truncated:false,ambiguous:false};
     for(const row of [...table.querySelectorAll('tbody tr')].filter(visible)){
         const cells=[...row.cells];if(cells.length!==h.length){s.ambiguous=true;continue;}
         const sup=cellValue(cells[supplier]);if(!sup)continue;
@@ -118,7 +139,14 @@ READ_FOLDER = r"""(request) => {
         const supplierMatches=norm(sup)===exactSupplier;
         const referenceMatches=refMatch(cellValue(cells[reference]),section);
         if(supplierMatches)s.matched_supplier_rows++;
-        if(referenceMatches)s.matched_reference_rows++;
+        if(referenceMatches){
+           s.matched_reference_rows++;
+           if(!s.reference_supplier_names.some(n=>norm(n)===norm(sup))){
+              if(s.reference_supplier_names.length<12&&sup.length<=250)
+                s.reference_supplier_names.push(sup);
+              else s.reference_supplier_names_truncated=true;
+           }
+        }
         if(!supplierMatches||!referenceMatches)continue;
         if(locked){
            const amount=cellValue(cells[total]);
@@ -127,7 +155,8 @@ READ_FOLDER = r"""(request) => {
         }else if(unlocked)s.matched_unlocked++;else s.ambiguous=true;
     }
  }
- return {verified:true,prefix,booked_by:bookedBy(),
+ const agent=bookedBy();
+ return {verified:true,prefix,booked_by:agent.name,booked_by_diagnostic:agent.diagnostic,
    available_balance:availableBalance(),
    lead_pax_name:request.commission?field('LEAD PAX'):null,sections};
 }"""
@@ -185,6 +214,15 @@ def result_for(row, raw, repeated=False):
     details = {"scanner_version": SCANNER_VERSION, "folder_prefix": raw.get("prefix"), "target_in_base": expected_base(row, base),
                "historical_credit_notes_verified": False,
                "repeated_reference_in_batch": repeated, "service_sections": {}}
+    diag = raw.get("booked_by_diagnostic")
+    if isinstance(diag, dict):
+        details["booked_by_diagnostic"] = {
+            k: diag.get(k) for k in (
+                "select_found", "hidden_field_found", "hidden_value_present",
+                "options_loaded", "hidden_option_matches", "selected_value_present",
+                "selected_matches_hidden", "status"
+            )
+        }
     try:
         details["available_balance_observed"] = str(money(raw.get("available_balance")))
     except ValueError:
@@ -204,6 +242,11 @@ def result_for(row, raw, repeated=False):
             "matched_unlocked_rows": section.get("matched_unlocked"),
             "matched_supplier_rows": section.get("matched_supplier_rows"),
             "matched_reference_rows": section.get("matched_reference_rows"),
+            "matching_reference_suppliers": [
+                n[:250] for n in section.get("reference_supplier_names", [])[:12]
+                if isinstance(n, str)
+            ],
+            "matching_reference_suppliers_truncated": bool(section.get("reference_supplier_names_truncated")),
             "observed_matched_locked_buying": total,
             "ambiguous_structure": bool(section.get("ambiguous"))
         }
@@ -248,10 +291,16 @@ async def inspect(page, row, job):
             return None
         # Let label/input widgets settle, but do not interact with them.
         await asyncio.sleep(1)
-        return await asyncio.wait_for(page.evaluate(READ_FOLDER, {
-            "folder": folder, "invoice": row["supplier_invoice"],
-            "supplier": job["supplier"], "commission": job["mode"] == "commission"
-        }), timeout=5)
+        request = {"folder": folder, "invoice": row["supplier_invoice"],
+                   "supplier": job["supplier"], "commission": job["mode"] == "commission"}
+        raw = await asyncio.wait_for(page.evaluate(READ_FOLDER, request), timeout=5)
+        # Agent options may arrive asynchronously after the form is visible.
+        # Give the verified page a bounded extra settling period. Keep the
+        # existing GET/HEAD-only network restrictions; do not submit a form.
+        if isinstance(raw, dict) and raw.get("verified") and not raw.get("booked_by"):
+            await asyncio.sleep(4)
+            raw = await asyncio.wait_for(page.evaluate(READ_FOLDER, request), timeout=5)
+        return raw
     except Exception:
         return None
 
