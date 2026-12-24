@@ -40,3 +40,36 @@ class CreditHistoryTests(unittest.TestCase):
         self.assertIsNone(result_for(row,raw)["details"]["verified_net_buying"])
         raw["sections"]["tickets"]["matched_locked"]=["100"]
         self.assertIsNone(result_for(row,raw,True)["details"]["verified_net_buying"])
+
+class AbsentHistoryTests(unittest.TestCase):
+    def evidence(self):
+        return {"status":"history_absence_confirmed","heading_found":False,
+                "table_found":False,"table_count":0,"visible_records":0,
+                "structural_issues":0,"rows":[],"absence_evidence":{
+                    "page_complete":True,"closing_information_count":1,
+                    "history_tables_any_visibility":0,"history_headings_any_visibility":0,
+                    "loading_indicator_visible":False}}
+    def test_absence_confirmed(self):
+        d, verified = credit_history_details({"credit_history":self.evidence()})
+        self.assertTrue(verified)
+        self.assertEqual(d["status"],"history_verified")
+        self.assertEqual(d["verification_basis"],"section_absent_on_complete_booking")
+        self.assertEqual(d["observed_matched_credit_buying"],"0.00")
+    def test_incomplete_absence_rejected(self):
+        for field,value in [("page_complete",False),("closing_information_count",0),
+                            ("history_tables_any_visibility",1),
+                            ("history_headings_any_visibility",1),("loading_indicator_visible",True)]:
+            h=self.evidence()
+            h["absence_evidence"][field]=value
+            self.assertFalse(credit_history_details({"credit_history":h})[1])
+    def test_no_blanket_assumption(self):
+        self.assertFalse(credit_history_details({"credit_history":{"status":"section_not_found"}})[1])
+    def test_absence_net(self):
+        row=dict(id="r",source_amount="54.60",source_currency="GBP")
+        raw=dict(verified=True,prefix="TL",booked_by="TEST",available_balance="75",
+                 credit_history=self.evidence(),
+                 sections={"hotel":{"locked":1,"unlocked":0,"matched_locked":[],
+                                    "matched_unlocked":0,"ambiguous":False}})
+        d=result_for(row,raw)["details"]
+        self.assertEqual(d["verified_net_buying"],"0.00")
+        self.assertTrue(d["historical_credit_notes_verified"])
