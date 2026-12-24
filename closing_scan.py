@@ -13,7 +13,7 @@ ORIGIN = "https://travelresourcemanager.com"
 HOSTS = {"travelresourcemanager.com", "www.travelresourcemanager.com"}
 BASES = {"TL": "GBP", "BT": "GBP", "CA": "CAD", "ML": "USD"}
 CENT = Decimal("0.01")
-SCANNER_VERSION = "closing-scan-v6"
+SCANNER_VERSION = "closing-scan-v7"
 
 # No field writes, button clicks or form submission. Only inspect the current DOM.
 READ_FOLDER = r"""(request) => {
@@ -176,19 +176,41 @@ READ_CREDIT_HISTORY = r"""(request) => {
   }
   const wanted=['X','CREATE DATE','SUMMARY','SUPPLIER','BUYING','SELLING','COMMISSION'];
   const header=t=>[...t.querySelectorAll('thead tr:last-child th')]
-      .map(c=>norm(c.innerText).replace(/\*/g,'').trim());
-  const tables=[...document.querySelectorAll('table')].filter(t=>
-    vis(t) && JSON.stringify(header(t))===JSON.stringify(wanted));
+      .map(c=>norm(vis(c)?c.innerText:c.textContent).replace(/\*/g,'').trim());
+  const allTables=[...document.querySelectorAll('table')];
+  const allHistoryTables=allTables.filter(t=>JSON.stringify(header(t))===JSON.stringify(wanted));
+  const tables=allHistoryTables.filter(vis);
   out.table_count=tables.length;
   out.table_found=tables.length===1;
   // Require the actual caption as well as the observed column signature.
   const headingText='CREDIT NOTES / PURCHASE REFUNDS';
-  const headings=[...document.querySelectorAll(
+  const allHeadings=[...document.querySelectorAll(
     'h1,h2,h3,h4,h5,h6,.card-title,.section-title,label,p,strong,span,div'
-  )].filter(e=>vis(e)&&norm(e.innerText)===headingText);
+  )].filter(e=>norm(e.textContent)===headingText||norm(e.innerText)===headingText);
+  const headings=allHeadings.filter(vis);
   out.heading_found=headings.length>0;
-  if(!tables.length){out.status='section_not_found';return out;}
-  if(tables.length!==1){out.status='multiple_history_tables';return out;}
+  if(!tables.length){
+    // The operator confirmed that TRM omits the whole section when
+    // a folder has never had a credit note. Only recognise this on a
+    // fully loaded booking with a unique, visible Closing Information table.
+    const closeHeader=['','REC#','LAST MODIFIED DATE','CLOSING DATE','ADMIN ID','BUYING','SELLING','COMMISSION','ACTION'];
+    const closingTables=allTables.filter(t=>vis(t)&&
+       JSON.stringify(header(t))===JSON.stringify(closeHeader));
+    const busy=[...document.querySelectorAll('[aria-busy="true"],.spinner-border,.spinner-grow')].some(vis);
+    out.absence_evidence={page_complete:document.readyState==='complete',
+       closing_information_count:closingTables.length,
+       history_tables_any_visibility:allHistoryTables.length,
+       history_headings_any_visibility:allHeadings.length,
+       loading_indicator_visible:busy};
+    const a=out.absence_evidence;
+    if(a.page_complete&&a.closing_information_count===1&&
+       a.history_tables_any_visibility===0&&a.history_headings_any_visibility===0&&
+       !a.loading_indicator_visible){
+      out.status='history_absence_confirmed';
+    }else out.status='section_not_found';
+    return out;
+  }
+  if(tables.length!==1||allHistoryTables.length!==1){out.status='multiple_history_tables';return out;}
   const table=tables[0];
   let associated=false, parent=table.parentElement;
   for(let i=0;parent&&i<6;i++,parent=parent.parentElement){
@@ -258,6 +280,101 @@ READ_CREDIT_HISTORY = r"""(request) => {
 }
 """
 
+READ_ACTION_SURFACE = r"""(request) => {
+  const clean=s=>String(s??'').replace(/\s+/g,' ').trim();
+  const norm=s=>clean(s).toUpperCase();
+  const vis=e=>Boolean(e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden]'));
+  const short=s=>clean(s).slice(0,160)||null;
+  const name=s=>short(String(s||'').replace(/\[\d+\]/g,'[ROW_ID]').replace(/\d{5,}/g,'[ID]'));
+  const fields='input:not([type=hidden]):not([type=button]):not([type=submit]),select,textarea';
+  const meta=e=>({tag:e.tagName.toLowerCase(),name:name(e.getAttribute('name')),
+    id:name(e.id),type:e.getAttribute('type'),class:short(e.getAttribute('class')),
+    disabled:Boolean(e.disabled),read_only:Boolean(e.readOnly),visible:vis(e)});
+  const headers=t=>[...t.querySelectorAll('thead tr:last-child th')].map(c=>
+    norm(vis(c)?c.innerText:c.textContent).replace(/\*/g,'').trim());
+  const rows=t=>[...t.tBodies].flatMap(b=>[...b.rows]);
+  const tableSection=h=>{
+    if(h.includes('TICKET NO')&&h.includes('TOTAL'))return 'tickets';
+    if(h.includes('HOTEL NAME')&&h.includes('TOTAL')&&h.includes('STATUS'))return 'hotel';
+    if(h.includes('VEHICLE TYPE')&&h.includes('TOTAL')&&h.includes('STATUS'))return 'transport';
+    if(h.includes('VISA TYPE')&&h.includes('TOTAL')&&h.includes('PAX'))return 'visa';
+    if(h.includes('DESCRIPTION')&&h.includes('QTY')&&h.includes('TOTAL'))return 'others';
+    return null;
+  };
+  const pm=norm(request.payment_for);
+  const target=['TICKETS','AVIATE','AVIATE TICKET','AVIATE TICKETS'].includes(pm)?'tickets':
+    pm==='HOTEL'?'hotel':['TRANSFER','TRANSFERS','TRANSPORT'].includes(pm)?'transport':
+    ['VISA','VISAS'].includes(pm)?'visa':'others';
+  const required={tickets:['PAX','TRAVEL DATE','FROM','TO'],hotel:['HOTEL NAME','DATE IN','DATE OUT'],
+    transport:['FROM','TO','DATE','VEHICLE TYPE'],visa:['PAX','COUNTRY'],others:['DESCRIPTION','QTY']};
+  function populated(c) {
+    if(!c)return false;
+    const a=[...c.querySelectorAll(fields)].filter(vis);
+    if(a.length!==1&&a.length!==0)return false;
+    const e=a[0];
+    const v=clean(e?(e.tagName==='SELECT'?e.selectedOptions[0]?.textContent:e.value):c.innerText);
+    return !!v&&!/^(-+|0(?:\.0+)?|SELECT(?:\s.*)?|CHOOSE(?:\s.*)?)$/i.test(v);
+  }
+  const report={version:'action-surface-v1',target_section:target,service_tables:[],
+    action_controls:[],closing_date_controls:[],closing_checkbox_tables:[]};
+  if(location.pathname.replace(/\/$/,'')!=='/'+request.folder+'/manage-booking'){
+    return {version:'action-surface-v1',status:'folder_not_verified'};
+  }
+  const tables=[...document.querySelectorAll('table')];
+  for(const t of tables.filter(vis)){
+    const h=headers(t),section=tableSection(h);
+    if(!section||!['others',target].includes(section))continue;
+    const service={section,table_id:name(t.id),headers:h,unlocked_populated_rows:0,
+      candidate:null};
+    for(const [index,r] of rows(t).entries()){
+      if(!vis(r)||r.cells.length!==h.length)continue;
+      const locked=Boolean(r.querySelector('.lockedEntry,.ti-lock-check,[title="Item is Closed and Locked"]'));
+      const unlocked=!locked&&Boolean(r.querySelector('button.removeRowRecord,button.removeRow,button.bg-danger'));
+      const enough=required[section].every(k=>h.includes(k)&&populated(r.cells[h.indexOf(k)]));
+      if(!unlocked||!enough)continue;
+      service.unlocked_populated_rows++;
+      if(service.candidate)continue;
+      const cols=['TICKET NO','STATUS','PAX','DESCRIPTION','QTY','FARE','TAX','RATE','PAYABLE','VAT','TOTAL',
+        'COMM.','SELL','SELLING','SUPPLIER','SUPLIER'];
+      service.candidate={row_ordinal:index+1,fields:[...r.cells].map((c,i)=>({
+        column:h[i],controls:[...c.querySelectorAll(fields)].filter(vis).slice(0,3).map(meta)
+      })).filter(c=>cols.includes(c.column)&&c.controls.length).slice(0,14)};
+    }
+    report.service_tables.push(service);
+  }
+  const allowed=[
+    'MAKE A CLOSING','MARK ITEMS AS CLOSED','MANAGE CREDIT NOTE','CREATE CREDIT NOTE',
+    'ADD MORE OTHERS','UPDATE RECORD','SAVE RECORD','ADD MORE','MAKE CLOSING','CLOSING'
+  ];
+  for(const e of document.querySelectorAll('button,a,[role=button],input[type=submit],input[type=button]')){
+    const variants=[e.innerText,e.textContent,e.getAttribute('title'),e.getAttribute('aria-label'),
+      e.matches('input')?e.value:''].map(norm);
+    const matched=allowed.find(k=>variants.includes(k));
+    if(!matched)continue;
+    const target=e.getAttribute('data-bs-target')||e.getAttribute('data-target');
+    report.action_controls.push({label:matched,...meta(e),
+      dialog_target:/^#[A-Za-z0-9_-]{1,80}$/.test(target||'')?target:null});
+    if(report.action_controls.length>=16)break;
+  }
+  for(const l of document.querySelectorAll('label')){
+    if(norm(l.textContent).replace(/\*/g,'').trim()!=='CLOSING DATE')continue;
+    const a=l.control?[l.control]:[...l.parentElement.querySelectorAll('input,select')];
+    for(const e of a.slice(0,3))report.closing_date_controls.push(meta(e));
+    if(report.closing_date_controls.length>=6)break;
+  }
+  for(const t of tables){
+    const h=headers(t);
+    if(!h.includes('BUYING')||!h.includes('COMMISSION')||!h.some(x=>['SELL','SELLING'].includes(x)))continue;
+    const checkbox=t.querySelector('tbody input[type=checkbox]');
+    if(!checkbox)continue;
+    report.closing_checkbox_tables.push({id:name(t.id),visible:vis(t),headers:h,
+      checkbox:meta(checkbox)});
+    if(report.closing_checkbox_tables.length>=8)break;
+  }
+  return report;
+}
+"""
+
 def money(value):
     s = str(value if value is not None else "").strip()
     s = re.sub(r"^(?:GBP|CAD|USD|£|\$)\s*", "", s)
@@ -315,6 +432,26 @@ def credit_history_details(raw):
         "observed_unresolved_credit_buying": None,
         "observed_total_refunds": None,
     }
+    # Distinguish an intentionally omitted empty section from unverified,
+    # hidden or partially loaded history. Operator-confirmed TRM behaviour.
+    a = h.get("absence_evidence")
+    if isinstance(a, dict):
+        result["absence_evidence"] = {k: a.get(k) for k in (
+            "page_complete", "closing_information_count", "history_tables_any_visibility",
+            "history_headings_any_visibility", "loading_indicator_visible")}
+    if (result["status"] == "history_absence_confirmed" and isinstance(a, dict)
+        and a.get("page_complete") is True and a.get("closing_information_count") == 1
+        and a.get("history_tables_any_visibility") == 0
+        and a.get("history_headings_any_visibility") == 0
+        and a.get("loading_indicator_visible") is False
+        and h.get("table_count") == 0 and h.get("visible_records") == 0
+        and h.get("rows") == [] and h.get("structural_issues") == 0
+        and h.get("heading_found") is False and h.get("table_found") is False):
+        result.update(status="history_verified", verification_basis="section_absent_on_complete_booking",
+                      observed_matched_credit_buying="0.00",
+                      observed_unresolved_credit_buying="0.00",
+                      observed_total_refunds="0.00")
+        return result, True
     if (result["status"] != "history_parsed" or
         not result["heading_found"] or not result["table_found"] or
         h.get("table_count") != 1 or result["structural_issues"] != 0):
@@ -355,6 +492,7 @@ def credit_history_details(raw):
         result["status"]="same_supplier_reference_unresolved"
         return result, False
     result["status"]="history_verified"
+    result["verification_basis"]="parsed_credit_history"
     return result, True
 
 
@@ -441,6 +579,9 @@ def result_for(row, raw, repeated=False):
             details["verified_net_buying"] = None
     else:
         details["verified_net_buying"] = None
+    surface = raw.get("action_surface")
+    if isinstance(surface, dict) and len(json.dumps(surface).encode()) <= 20000:
+        details["action_surface"] = surface
     result["details"] = details
     if not base:
         result["message"] = "Folder inspected, but TRM base currency needs verification."
@@ -586,7 +727,7 @@ async def handle_read_only_route(route, folder, stats):
                 pass
 
 
-async def inspect(page, row, job):
+async def inspect(page, row, job, include_action_surface=False):
     folder = row["folder"]
     if not isinstance(folder, str) or not re.fullmatch(r"[0-9]{1,30}", folder):
         return None
@@ -613,11 +754,23 @@ async def inspect(page, row, job):
             await asyncio.sleep(4)
             raw = await asyncio.wait_for(page.evaluate(READ_FOLDER, request), timeout=5)
         if isinstance(raw, dict) and raw.get("verified"):
+            # Wait briefly for the load event before deciding that a section
+            # has been omitted. A timeout does not prove absence.
+            try:
+                await page.wait_for_load_state("load", timeout=5000)
+            except Exception:
+                pass
             try:
                 raw["credit_history"] = await asyncio.wait_for(
                     page.evaluate(READ_CREDIT_HISTORY, request), timeout=5)
             except Exception:
                 raw["credit_history"] = {"status": "history_read_failed"}
+            if include_action_surface:
+                try:
+                    raw["action_surface"] = await asyncio.wait_for(
+                        page.evaluate(READ_ACTION_SURFACE, request), timeout=5)
+                except Exception:
+                    raw["action_surface"] = {"status": "probe_failed"}
         return raw
     except Exception:
         return None
@@ -658,11 +811,14 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                 counts = Counter((r["folder"], norm(r["supplier_invoice"])) for r in rows)
                 deadline = asyncio.get_running_loop().time() + 12*60
                 results = []
-                for row in rows:
+                for index, row in enumerate(rows):
                     if asyncio.get_running_loop().time() < deadline:
                         current_folder = row["folder"]
                         lookup_stats.clear()
-                        raw = await inspect(page, row, job)
+                        # Only sample the first five supplier payment rows,
+                        # keeping action metadata bounded on large batches.
+                        raw = await inspect(page, row, job,
+                            include_action_surface=index < 5 and job["mode"] == "supplier_payment")
                         if isinstance(raw, dict) and raw.get("verified"):
                             raw["agent_lookup_diagnostic"] = dict(lookup_stats)
                         result = result_for(row, raw, counts[(row["folder"], norm(row["supplier_invoice"]))] > 1)
