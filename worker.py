@@ -25,16 +25,84 @@ def minor(v, positive=False, allow_negative=False):
     return fmt(v)
 
 def parse_spms(payload):
-    if not isinstance(payload,dict) or payload.get("source")!="SPMS" or payload.get("version")!=1: raise ValueError("Unsupported SPMS request.")
+
+    if (
+        not isinstance(payload, dict)
+        or payload.get("source") != "SPMS"
+        or payload.get("version") != 1
+    ):
+
+        raise ValueError(
+            "Unsupported SPMS request."
+        )
+
     uuid.UUID(payload["paymentId"])
-    lines=payload.get("lines")
-    if not isinstance(lines,list) or not 1<=len(lines)<=1000: raise ValueError("Invalid SPMS folder rows.")
-    req=dict(payload,bankDebit=minor(payload["bankDebit"],True),charges=minor(payload["charges"]),reviewRepeatedRows=True,lines=[dict(x,amount=minor(x["amount"], True, allow_negative=True))) for x in lines])
-    # The database/GUI send minor units; the Python request validator receives decimal strings.
-    req.pop("paymentPaste",None)
-    r=parse_request(req)
-    minor(payload["requestedAmount"],True)
-    if r["sourceTotal"]!=payload["requestedAmount"]: raise ValueError("SPMS amount does not equal the folder sum.")
+
+    lines = payload.get("lines")
+
+    if (
+        not isinstance(lines, list)
+        or not 1 <= len(lines) <= 1000
+    ):
+
+        raise ValueError(
+            "Invalid SPMS folder rows."
+        )
+
+    req = dict(
+
+        payload,
+
+        bankDebit=minor(
+            payload["bankDebit"],
+            True
+        ),
+
+        charges=minor(
+            payload["charges"]
+        ),
+
+        reviewRepeatedRows=True,
+
+        lines=[
+
+            dict(
+
+                x,
+
+                amount=minor(
+
+                    x["amount"],
+
+                    True,
+
+                    allow_negative=True
+
+                )
+
+            )
+
+            for x in lines
+
+        ]
+
+    )
+
+    req.pop("paymentPaste", None)
+
+    r = parse_request(req)
+
+    minor(
+        payload["requestedAmount"],
+        True
+    )
+
+    if r["sourceTotal"] != payload["requestedAmount"]:
+
+        raise ValueError(
+            "SPMS amount does not equal the folder sum."
+        )
+
     return r
 
 def safe_message(error,env):
