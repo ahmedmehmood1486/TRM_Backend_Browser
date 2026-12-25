@@ -10,13 +10,17 @@ from queue_client import Queue
 from closing_scan import run_closing_scan
 
 def minor(v, positive=False, allow_negative=False):
+
     if (
         type(v) is not int
         or abs(v) > MAX_AMOUNT
         or (not allow_negative and v < 0)
         or (positive and v == 0)
     ):
-        raise ValueError("Invalid SPMS amount in minor units.")
+
+        raise ValueError(
+            "Invalid SPMS amount in minor units."
+        )
 
     return fmt(v)
 
