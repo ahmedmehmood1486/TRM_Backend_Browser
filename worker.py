@@ -9,9 +9,15 @@ from trm_browser import BrowserManager
 from queue_client import Queue
 from closing_scan import run_closing_scan
 
-def minor(v,positive=False):
-    if type(v) is not int or not 0<=v<=MAX_AMOUNT or positive and v==0:
+def minor(v, positive=False, allow_negative=False):
+    if (
+        type(v) is not int
+        or abs(v) > MAX_AMOUNT
+        or (not allow_negative and v < 0)
+        or (positive and v == 0)
+    ):
         raise ValueError("Invalid SPMS amount in minor units.")
+
     return fmt(v)
 
 def parse_spms(payload):
@@ -19,7 +25,7 @@ def parse_spms(payload):
     uuid.UUID(payload["paymentId"])
     lines=payload.get("lines")
     if not isinstance(lines,list) or not 1<=len(lines)<=1000: raise ValueError("Invalid SPMS folder rows.")
-    req=dict(payload,bankDebit=minor(payload["bankDebit"],True),charges=minor(payload["charges"]),reviewRepeatedRows=True,lines=[dict(x,amount=minor(x["amount"],True)) for x in lines])
+    req=dict(payload,bankDebit=minor(payload["bankDebit"],True),charges=minor(payload["charges"]),reviewRepeatedRows=True,lines=[dict(x,amount=minor(x["amount"], True, allow_negative=True))) for x in lines])
     # The database/GUI send minor units; the Python request validator receives decimal strings.
     req.pop("paymentPaste",None)
     r=parse_request(req)
