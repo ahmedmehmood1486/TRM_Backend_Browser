@@ -88,18 +88,18 @@ def parse_sheet(raw):
         if re.fullmatch(rf"{CUR}|£|\$|€", av, re.I) or not av and cell(r, ai+1) and ai+1 < len(h) and h[ai+1] == "":
             cur = currency(av) or cur
             av = cell(r, ai+1)
-        amount = money(av)
-        if amount <= 0: raise ValueError(f"Row {i}: amount must be positive.")
+        amount = money(av, allow_negative=True)
+        if amount == 0: raise ValueError(f"Row {i}: amount must not be zero.")
         if cur: found.add(cur)
         remarks = cell(r, ri)
         if remarks and norm(remarks) != "CLOSED": warnings.append(i)
-        lines.append(dict(folder=f, amount=amount, invoice=cell(r, si), service=cell(r, pi), remarks=remarks, sheetGBP=money(cell(r, gi)) if cell(r, gi) else None))
+        lines.append(dict(folder=f, amount=amount, invoice=cell(r, si), service=cell(r, pi), remarks=remarks, sheetGBP=money(cell(r, gi), allow_negative=True) if cell(r, gi) else None))
     if not lines: raise ValueError("No payment lines found.")
     if len(found) > 1: raise ValueError("Mixed source currencies detected.")
     return lines, next(iter(found), ""), warnings
 
 def allocate(weights, total):
-    if not weights or any(w <= 0 for w in weights) or total < 0:
+    if not weights or any(type(w) is not int or w == 0 for w in weights) or type(total) is not int or total < 0 or sum(weights) <= 0:
         raise ValueError("Invalid allocation.")
     s = sum(weights)
     parts = [divmod(w * total, s) for w in weights]
@@ -130,28 +130,45 @@ def parse_request(b):
         lines, sheet_currency, warnings = [], "", []
         for r in b["lines"]:
             if not isinstance(r, dict): raise ValueError("Invalid payment line.")
-            lines.append(dict(folder=text(r.get("folder"), "folder", 60, True), amount=money(r.get("amount")), invoice=text(r.get("invoice",""), "invoice",200), service=text(r.get("service",""),"service",200), remarks=text(r.get("remarks",""),"remarks",200)))
+            lines.append(dict(folder=text(r.get("folder"), "folder", 60, True), amount=money(r.get("amount"), allow_negative=True), invoice=text(r.get("invoice",""), "invoice",200), service=text(r.get("service",""),"service",200), remarks=text(r.get("remarks",""),"remarks",200)))
             if lines[-1]["remarks"] and norm(lines[-1]["remarks"]) != "CLOSED": warnings.append(len(lines))
     else: raise ValueError("Paste payment data or supply payment lines.")
-    if not lines or len(lines)>1000 or any(x["amount"] <= 0 for x in lines): raise ValueError("Use 1–1000 positive payment lines.")
+    if not lines or len(lines)>1000 or any(x["amount"] == 0 for x in lines): raise ValueError("Use 1–1000 nonzero signed payment lines.")
     if sheet_currency and sheet_currency != currency: raise ValueError("Sheet and selected currencies differ.")
     source = sum(x["amount"] for x in lines)
     bank_total = debit + charges
     target = source if currency == "GBP" else bank_total
+    if source <= 0: raise ValueError("Trade invoice requires a positive net payment; a net refund needs a purchase return.")
     if debit <= 0 or max(source,bank_total) > MAX_AMOUNT: raise ValueError("Payment amount out of range.")
     if currency == "GBP" and debit != source: raise ValueError("GBP principal debit must equal the payment total; enter fees separately.")
     strip = b.get("stripTL") is not False
     groups, seen, repeated = {}, set(), False
     for r in lines:
         f = folder(r["folder"], strip)
-        groups[f] = groups.get(f, 0) + r["amount"]
+        group = groups.setdefault(f, {"positive": [], "negative": []})
+        group["positive" if r["amount"] > 0 else "negative"].append(r["amount"])
         k = f, r["amount"], r["invoice"], r["service"]
         repeated = repeated or k in seen
         seen.add(k)
     if (repeated or warnings) and b.get("reviewRepeatedRows") is not True: raise ValueError("Review repeated rows and non-Closed remarks before confirming.")
-    targets = list(groups.values()) if currency == "GBP" else allocate(list(groups.values()), target)
-    if min(targets) <= 0: raise ValueError("A folder allocation is below one penny.")
-    return dict(supplier=supplier,branch=branch,reference=reference,date=post_date,currency=currency,bankDescription=desc,chargesDescription=fee_desc,sourceTotal=source,bankTotal=bank_total,target=target,stripTL=strip,folders=[dict(folder=f,source=n,target=t) for (f,n),t in zip(groups.items(),targets)])
+    # Allocate positive and negative source buckets separately; same net
+    # source total, exact signed GBP sum, deterministic remainder ordering.
+    buckets = [(f, sign, sum(g[sign])) for f, g in groups.items()
+               for sign in ("positive", "negative") if g[sign]]
+    targets = [v for _, _, v in buckets] if currency == "GBP" else allocate([v for _, _, v in buckets], target)
+    folders = {f: dict(folder=f, source=sum(g["positive"])+sum(g["negative"]),
+                       target=0, positiveTarget=0, negativeTarget=0) for f, g in groups.items()}
+    for (f, sign, weight), value in zip(buckets, targets):
+        if value == 0 or (value > 0) != (weight > 0) or abs(value) > MAX_AMOUNT:
+            raise ValueError("Signed folder allocation is zero or out of range.")
+        folders[f]["target"] += value
+        folders[f][sign + "Target"] = value
+        if currency != "GBP" and any(x == 0 for x in allocate(
+                [abs(a) for a in groups[f][sign]], abs(value))):
+            raise ValueError("A payment line rounds to zero GBP; review the payment.")
+    if sum(x["target"] for x in folders.values()) != target or any(abs(x["target"]) > MAX_AMOUNT for x in folders.values()):
+        raise ValueError("Folder allocated totals do not reconcile.")
+    return dict(supplier=supplier,branch=branch,reference=reference,date=post_date,currency=currency,bankDescription=desc,chargesDescription=fee_desc,sourceTotal=source,bankTotal=bank_total,target=target,stripTL=strip,folders=list(folders.values()))
 
 def subset(entries,target,limit=150_000):
     if len(entries)>120: return "complex", []
@@ -175,6 +192,20 @@ def subset(entries,target,limit=150_000):
     opts=[p for p in dp.get(target,[]) if p]
     return ("unmatched" if not opts else "matched" if len(opts)==1 else "ambiguous"),opts
 
+def match_folder(f, candidates):
+    # Explicit supplier refund amounts must be verified against actual
+    # negative closing records, not a coincidentally identical net amount.
+    if not f.get("negativeTarget"):
+        return subset(candidates, f["target"])
+    parts = [subset([e for e in candidates if e["amount"] < 0], f["negativeTarget"])]
+    if f.get("positiveTarget"):
+        parts.append(subset([e for e in candidates if e["amount"] > 0], f["positiveTarget"]))
+    for status in ("complex", "unmatched", "ambiguous"):
+        if any(p[0] == status for p in parts):
+            return status, []
+    return "matched", [tuple(i for _, opts in parts for i in opts[0])]
+
+
 def preview(r,snapshot):
     if norm(r["supplier"])!=norm(snapshot.get("supplier")) or r["branch"] and norm(r["branch"])!=norm(snapshot.get("branch")): raise ValueError("TRM supplier or branch mismatch.")
     rows=snapshot.get("rows")
@@ -185,13 +216,14 @@ def preview(r,snapshot):
         cid=c.get("id")
         if not isinstance(cid,str) or not cid or cid in ids: raise ValueError("Missing or duplicate TRM closing identifier.")
         ids.add(cid)
+        if type(c.get("amount")) is not int or abs(c["amount"]) > MAX_AMOUNT: raise ValueError("Invalid closing amount.")
         if c.get("eligible") is not False:
             groups.setdefault(folder(c["folder"],r["stripTL"]),[]).append(c)
     folders=[]
     chosen=[]
     for f in r["folders"]:
         candidates=groups.get(f["folder"],[])
-        status,opts=subset(candidates,f["target"])
+        status,opts=match_folder(f,candidates)
         selected=[c for c in candidates if status=="matched" and c["id"] in opts[0]]
         chosen.extend(c["id"] for c in selected)
         folders.append(dict(**f,status=status,candidates=len(candidates),closings=[dict(amount=c["amount"],service=c.get("service",""),reference=c.get("reference","")) for c in selected]))
