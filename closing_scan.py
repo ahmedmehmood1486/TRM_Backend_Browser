@@ -1,4 +1,4 @@
-"""Read-only TRM folder diagnostics. No save/closing/credit-note action."""
+"""Read-only TRM folder diagnostics. Visa dialog preflight opens only a modal; no save/closing/credit-note action."""
 import asyncio
 import json
 import re
@@ -727,6 +727,127 @@ async def handle_read_only_route(route, folder, stats):
                 pass
 
 
+DIALOG_PROBE_VERSION = "closing-dialog-preflight-v1"
+TRIGGER = "button.closing-folder"
+DATE = 'input[name="closing_date"]:visible'
+SUBMIT = 'button[name="folderClosing"]:visible'
+
+# Never return a raw service ID, passenger name, or page content.
+VISA_KEY = r"""ordinal => {
+    const visible = e => Boolean(e && e.getClientRects().length &&
+      getComputedStyle(e).visibility === 'visible' && !e.closest('[hidden]'));
+    const headers = t => [...t.querySelectorAll('thead tr:last-child th')]
+      .map(e => String(e.innerText || '').replace(/\*/g,'').trim().toUpperCase());
+    const tables = [...document.querySelectorAll('table')].filter(t =>
+      visible(t) && ['PAX','VISA TYPE','TOTAL'].every(h => headers(t).includes(h)));
+    if (tables.length !== 1) return null;
+    const rows = [...tables[0].tBodies].flatMap(t => [...t.rows]);
+    const r = rows[ordinal - 1];
+    if (!visible(r) || r.querySelector('.lockedEntry,.ti-lock-check') ||
+        !r.querySelector('button.removeRowRecord,button.removeRow,button.bg-danger'))
+      return null;
+    const fields = [...r.querySelectorAll('input[name]')].filter(e =>
+      /^v\[[0-9]+\]\[payable\]$/.test(e.name));
+    if (fields.length !== 1 || !visible(fields[0]) ||
+        fields[0].disabled || fields[0].readOnly) return null;
+    return fields[0].name.match(/^v\[([0-9]+)\]/)[1];
+}"""
+
+READ_DIALOG = r"""key => {
+    const visible = e => Boolean(e && e.getClientRects().length &&
+      getComputedStyle(e).visibility === 'visible' && !e.closest('[hidden]'));
+    const clean = v => String(v ?? '').replace(/\s+/g,' ').trim();
+    const all = [...document.querySelectorAll('input.itemClose')];
+    const candidates = all.filter(e => e.name === 'visa[' + key + ']');
+    const checks = candidates.filter(visible);
+    const item = checks.length === 1 && candidates.length === 1 ? checks[0] : null;
+    const dates = [...document.querySelectorAll('input[name="closing_date"]')].filter(visible);
+    const submits = [...document.querySelectorAll('button[name="folderClosing"]')].filter(visible);
+    const d = dates.length === 1 ? dates[0] : null;
+    const s = submits.length === 1 ? submits[0] : null;
+    const result = {
+      date_visible: Boolean(d), date_editable: Boolean(d && !d.readOnly && !d.disabled),
+      submit_visible: Boolean(s), submit_enabled: Boolean(s && !s.disabled),
+      total_selectable_items: all.filter(visible).length,
+      selected_items: all.filter(e => e.checked).length,
+      matching_visa_checkboxes: checks.length,
+      candidate_checkbox_enabled: Boolean(item && !item.disabled),
+      existing_buying: null, existing_selling: null, existing_commission: null,
+    };
+    if (item) {
+      const row = item.closest('tr'), table = item.closest('table');
+      const headers = [...(table?.querySelectorAll('thead tr:last-child th') || [])]
+        .map(e => clean(e.innerText).replace(/\*/g,'').toUpperCase());
+      function val(aliases) {
+        const index = headers.findIndex(h => aliases.includes(h));
+        const cell = row?.cells[index];
+        if (!cell) return null;
+        const v = clean(cell.innerText);
+        return /^-?[0-9,]+(?:\.[0-9]{1,2})?$/.test(v) ? v : null;
+      }
+      result.existing_buying = val(['BUYING']);
+      result.existing_selling = val(['SELL','SELLING']);
+      result.existing_commission = val(['COMMISSION']);
+    }
+    // This result confirms controls/identity, not pricing or permission.
+    result.status = d && !d.disabled && !d.readOnly && s && !s.disabled &&
+      item && !item.disabled && result.selected_items === 0
+      ? 'controls_and_identity_verified' : 'review_required';
+    return result;
+}"""
+
+async def probe_closing_dialog(page, folder, surface):
+    report = {"version": DIALOG_PROBE_VERSION, "status": "not_applicable", "can_post": False}
+    if not isinstance(surface, dict) or surface.get("target_section") != "visa":
+        return report
+    candidates = [t.get("candidate") for t in surface.get("service_tables", [])
+                  if t.get("section") == "visa"]
+    ordinal = candidates[0].get("row_ordinal") if (
+        len(candidates) == 1 and isinstance(candidates[0], dict)) else None
+    if type(ordinal) is not int or ordinal < 1:
+        return dict(report, status="candidate_not_verified")
+    u = urlparse(page.url)
+    if (u.scheme != "https" or u.hostname != "travelresourcemanager.com" or
+        u.username or u.password or u.port or
+        u.path.rstrip("/") != f"/{folder}/manage-booking"):
+        return dict(report, status="folder_not_verified")
+    # The existing scanner already restricts POSTs. Temporarily block ALL
+    # browser network during modal opening, and discard the UI before restore.
+    if page.context.service_workers:
+        return dict(report, status="service_worker_present")
+    if await page.locator(DATE).count() or await page.locator(SUBMIT).count():
+        return dict(report, status="dialog_already_open")
+    key = await page.evaluate(VISA_KEY, ordinal)
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9]+", key):
+        return dict(report, status="candidate_id_unverified")
+    trigger = page.locator(TRIGGER + ":visible")
+    if await trigger.count() != 1 or not await trigger.is_enabled():
+        return dict(report, status="trigger_not_verified")
+    async def block(route):
+        await route.abort()
+    context = page.context
+    await context.set_offline(True)
+    try:
+        await page.route("**/*", block)
+        try:
+            await trigger.click(timeout=3000)
+            await page.locator(SUBMIT).wait_for(state="visible", timeout=5000)
+            return dict(report, **await page.evaluate(READ_DIALOG, key))
+        except Exception:
+            return dict(report, status="dialog_probe_failed")
+        finally:
+            # No closing date, row checkbox, save, or submit is ever modified.
+            # Destroy the modal/document while still offline.
+            try:
+                await page.goto("about:blank", timeout=3000)
+            except Exception:
+                await page.close()
+            if not page.is_closed():
+                await page.unroute("**/*", block)
+    finally:
+        await context.set_offline(False)
+
+
 async def inspect(page, row, job, include_action_surface=False):
     folder = row["folder"]
     if not isinstance(folder, str) or not re.fullmatch(r"[0-9]{1,30}", folder):
@@ -771,13 +892,20 @@ async def inspect(page, row, job, include_action_surface=False):
                         page.evaluate(READ_ACTION_SURFACE, request), timeout=5)
                 except Exception:
                     raw["action_surface"] = {"status": "probe_failed"}
+                try:
+                    surface = raw["action_surface"]
+                    surface["dialog_probe"] = await probe_closing_dialog(page, folder, surface)
+                except Exception:
+                    raw["action_surface"]["dialog_probe"] = {
+                        "version": DIALOG_PROBE_VERSION,
+                        "status": "dialog_probe_failed", "can_post": False}
         return raw
     except Exception:
         return None
 
 
 async def run_closing_scan(queue, env, invoice_posting_enabled):
-    print(f"TRM closing scanner version: {SCANNER_VERSION}", flush=True)
+    print(f"TRM closing scanner version: {SCANNER_VERSION}; {DIALOG_PROBE_VERSION}", flush=True)
     job = await queue.call("spms_trm_closing_worker_claim")
     if job is None:
         print("No eligible closing scan.", flush=True)
@@ -815,6 +943,9 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                     if asyncio.get_running_loop().time() < deadline:
                         current_folder = row["folder"]
                         lookup_stats.clear()
+                        if page.is_closed():
+                            page = await browser.context.new_page()
+                            await page.route("**/*", read_only)
                         # Only sample the first five supplier payment rows,
                         # keeping action metadata bounded on large batches.
                         raw = await inspect(page, row, job,
