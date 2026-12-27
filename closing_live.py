@@ -501,10 +501,59 @@ async def process_live(queue,job,browser):
         if not number:raise ValueError("New closing record not uniquely verified")
         await finish(queue,job,"created","Verified exact locked service and new TRM closing record.",number)
         return "created"
-    except Exception:
-        status="unknown" if write_intent else "needs_review"
-        message=("A live write may have occurred. Inspect TRM manually; never retry." if write_intent else
-                 "Live preflight blocked before save. No closing write was authorized.")
+
+    except Exception as exc:
+
+        status = "unknown" if write_intent else "needs_review"
+
+        if write_intent:
+
+            message = (
+                "A live write may have occurred. "
+                "Inspect TRM manually; never retry."
+            )
+
+        else:
+
+            allowed_errors = {
+                "Folder not verified",
+                "Original form not verified",
+                "Approved existing service draft did not verify",
+                "Existing-service save form not verified",
+                "Fresh calculation differs from approval",
+                "Closing record history not verified",
+                "Sequential group history incomplete",
+                "Ambiguous closing history",
+                "Previous group identity invalid",
+                "Previous closing receipt no longer verified",
+                "Previous locked service no longer verified",
+                "Sequential net amounts differ",
+                "Unexpected matching historical service",
+                "Live intent not confirmed",
+                "Unrecognized amount"
+            }
+
+            reason = (
+                str(exc)
+                if isinstance(exc, ValueError)
+                and str(exc) in allowed_errors
+                else type(exc).__name__
+            )
+
+            import traceback
+
+            frames = traceback.extract_tb(exc.__traceback__)
+
+            line = frames[-1].lineno if frames else 0
+
+            message = (
+                f"Closing blocked before save | "
+                f"Reason: {reason} | "
+                f"Line: {line}"
+            )
+
+        print(message, flush=True)
+        
         try:await finish(queue,job,status,message)
         except Exception:print("Live job outcome not recorded; lease recovery required.",flush=True)
         return status
