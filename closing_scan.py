@@ -661,7 +661,12 @@ async def closing_pending(queue):
     pending = await queue.call("spms_trm_closing_worker_pending")
     if type(pending) is not bool:
         raise RuntimeError("Invalid closing queue pending response.")
-    return pending
+    if pending:
+        return True
+    live_pending = await queue.call("spms_trm_closing_live_pending")
+    if type(live_pending) is not bool:
+        raise RuntimeError("Invalid live closing queue pending response.")
+    return live_pending
 
 
 async def finish(queue, job, status, message, rows=None):
@@ -1255,6 +1260,11 @@ async def inspect(page, row, job, include_action_surface=False, repeated_folder=
 
 
 async def run_closing_scan(queue, env, invoice_posting_enabled):
+    # Lazy import avoids changing worker.py or check_queue.py. Install SQL
+    # and closing_live.py before replacing this scanner.
+    from closing_live import run_live_if_pending
+    if await run_live_if_pending(queue, env, invoice_posting_enabled):
+        return
     print(f"TRM closing scanner version: {SCANNER_VERSION}; {DIALOG_PROBE_VERSION}; {OTHERS_PROBE_VERSION}", flush=True)
     job = await queue.call("spms_trm_closing_worker_claim")
     if job is None:
