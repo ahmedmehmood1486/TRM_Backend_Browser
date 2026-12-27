@@ -5,6 +5,7 @@ possible write. Only validated lookups, edit-lock requests and approved save/clo
 the page. Never print raw request bodies, browser errors or record content.
 """
 import asyncio
+import json
 import re
 import tempfile
 from collections import Counter
@@ -20,7 +21,7 @@ from closing_scan import (approved_supplier_id,
     prepare_existing_service, service_hash
 )
 
-VERSION="closing-live-group-v6-saved-services"
+VERSION="closing-live-group-v7-saved-services"
 
 def valid_url(url,folder,allow_ajax=False):
     try:
@@ -592,6 +593,7 @@ async def verify_group_predecessors(page, job, raw, before):
         req={"invoice":item["supplier_invoice"],"supplier":job["supplier"],
              "key":item["service_key"],"locked":True,"section":p.get("service_section","others")}
         choice=approved_supplier_id({"folder":job["row"]["folder"],"supplier_invoice":item["supplier_invoice"]},job,req["section"])
+        if p.get('saved_only'):choice=p['supplier_id']
         if choice:req["approved_supplier_id"]=choice
         service=await page.evaluate(FIND_SERVICE,req)
         if not persisted_service_matches(service,p):
@@ -630,6 +632,10 @@ async def saved_plan(page, job, raw, result):
         name,item,cost,_,_=expected[n]
         data=await page.evaluate(FIND_SERVICE,dict(section=name,key=item,invoice=row["supplier_invoice"],
             supplier=job["supplier"],locked=False,approved_supplier_id=p["supplier_id"]))
+        if 'baseline_receipts' in p:
+            if (not data or service_hash(json.dumps([p['supplier_id'],data],sort_keys=True))!=p['saved_hashes'][n-1]
+                or (n==seq and p['saved_hashes'][n-1]!=p['service_candidate_hash'])):
+                raise ValueError('Saved booking no longer matches approval')
         if (not data or data["key"]!=item or money(data["vat"])!=0 or money(data["payable"])!=money(cost)
             or not amounts_match(data,dict(buying=cost,selling=cost,commission="0.00"))):
             raise ValueError("Saved booking no longer matches approval")
@@ -670,7 +676,11 @@ async def process_live(queue,job,browser):
         if not isinstance(before,list):raise ValueError("Closing record history not verified")
         prior_keys=await verify_group_predecessors(page,job,raw,before) if group else set()
         if saved_only:
-            permitted={approved["baseline_receipt"]}|{str(x["record_number"]) for x in job["prior_group_jobs"]}
+            baseline=approved.get('baseline_receipts')
+            if baseline is None:baseline=[approved['baseline_receipt']]
+            permitted=set(baseline)|{str(x['record_number']) for x in job['prior_group_jobs']}
+            if len(permitted)!=len(baseline)+len(job['prior_group_jobs']) or len(before)!=len(permitted):
+                raise ValueError('Receipt history changed before closing')
             if {x["record_number"] for x in before}!=permitted:
                 raise ValueError("Receipt history changed before closing")
         else:
