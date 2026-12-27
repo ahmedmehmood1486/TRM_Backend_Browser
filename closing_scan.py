@@ -1,4 +1,4 @@
-"""Read-only TRM folder diagnostics. Visa dialog preflight opens only a modal; no save/closing/credit-note action."""
+"""TRM diagnostics with offline unsaved Others draft and Visa modal probes; no save/closing/credit-note action."""
 import asyncio
 import json
 import re
@@ -605,8 +605,12 @@ def result_for(row, raw, repeated=False):
     else:
         details["verified_net_buying"] = None
     surface = raw.get("action_surface")
-    if isinstance(surface, dict) and len(json.dumps(surface).encode()) <= 20000:
-        details["action_surface"] = surface
+    if isinstance(surface, dict):
+        if len(json.dumps(surface).encode()) <= 20000:
+            details["action_surface"] = surface
+        others_probe = surface.get("others_draft_probe")
+        if isinstance(others_probe, dict) and len(json.dumps(others_probe).encode()) <= 10000:
+            details["others_draft_preflight"] = others_probe
     result["details"] = details
     if not base:
         result["message"] = "Folder inspected, but TRM base currency needs verification."
@@ -645,6 +649,11 @@ def result_for(row, raw, repeated=False):
             details["negative_available_balance"] = False
     except (ValueError, InvalidOperation, TypeError):
         pass
+    other = details.get("others_draft_preflight", {})
+    if other.get("status") == "draft_values_verified":
+        result["message"] += " New Others draft verified offline; not saved."
+    elif other.get("status") not in (None, "not_applicable"):
+        result["message"] += " Others draft needs review; not saved."
     return result
 
 
@@ -898,7 +907,288 @@ async def probe_closing_dialog(page, folder, surface):
         await context.set_offline(False)
 
 
-async def inspect(page, row, job, include_action_surface=False):
+OTHERS_DRAFT_DOM = r"""(request) => {
+  const clean=v=>String(v??'').replace(/\s+/g,' ').trim();
+  const norm=v=>clean(v).toUpperCase();
+  const vis=e=>Boolean(e&&e.getClientRects().length&&
+    getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden]'));
+  const locked=r=>Boolean(r.querySelector('.lockedEntry,.ti-lock-check,[title="Item is Closed and Locked"]'));
+  const wanted=['X','DESCRIPTION','QTY','RATE','PAYABLE','VAT','TOTAL','COMM.','SELL','SUPPLIER'];
+  const controls='input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]),select,textarea';
+  const headers=t=>[...t.querySelectorAll('thead tr:last-child th')].map(
+    c=>norm(c.innerText).replace(/\*/g,'').trim().replace(/^SUPLIER$/,'SUPPLIER'));
+  const rows=t=>[...t.tBodies].flatMap(b=>[...b.rows]).filter(vis);
+  const result=(status,more={})=>({status,...more});
+  const fieldMap={description:1,quantity:2,rate:3,payable:4,vat:5,
+    total:6,commission:7,selling:8,supplier:9};
+  const amount=e=>{
+    let v=clean(e?.value).replace(/^(?:GBP|CAD|USD|£|\$)\s*/, '');
+    if(/^\([^()]+\)$/.test(v))v='-'+v.slice(1,-1);
+    if(!/^-?(?:\d{1,12}|\d{1,3}(?:,\d{3}){1,3})(?:\.\d{1,2})?$/.test(v))return null;
+    return Number(v.replace(/,/g,'')).toFixed(2);
+  };
+  const writable=e=>Boolean(e&&vis(e)&&!e.disabled&&!e.readOnly);
+  const rowSignature=r=>JSON.stringify({
+    html:[...r.cells].map(c=>clean(c.innerText)),locked:locked(r),
+    fields:[...r.querySelectorAll('input,select,textarea')].map(e=>[
+      e.name,e.value,e.checked,Boolean(e.disabled),Boolean(e.readOnly)
+    ])
+  });
+  if(location.pathname.replace(/\/$/,'')!=='/'+request.folder+'/manage-booking')
+    return result('folder_not_verified');
+  const tables=[...document.querySelectorAll('table')].filter(
+    t=>vis(t)&&JSON.stringify(headers(t))===JSON.stringify(wanted));
+  if(tables.length!==1)return result('others_table_not_unique');
+  const table=tables[0], current=rows(table);
+  if(request.command==='capture'){
+    if(current.length>200)return result('too_many_existing_rows');
+    window.__spmsOthersDraftV1={table,previous:current,
+      signatures:current.map(rowSignature),newRow:null,fields:null};
+    return result('captured',{existing_rows:current.length});
+  }
+  const state=window.__spmsOthersDraftV1;
+  if(!state||state.table!==table)return result('snapshot_not_verified');
+  const same=state.previous.every((r,i)=>current.includes(r)&&
+    rowSignature(r)===state.signatures[i]);
+  if(!same)return result('existing_rows_changed');
+  const added=current.filter(r=>!state.previous.includes(r));
+  if(added.length!==1||current.length!==state.previous.length+1)
+    return result('new_row_not_unique',{added_visible_rows:added.length});
+  const row=added[0];
+  if(locked(row)||row.cells.length!==wanted.length||
+     [...row.cells].some(c=>c.colSpan!==1||c.rowSpan!==1)||
+     !row.querySelector('button.removeRow,button.removeRowRecord,button.bg-danger'))
+    return result('new_row_structure_unverified');
+  const f={};
+  for(const [key,index] of Object.entries(fieldMap)){
+    const a=[...row.cells[index].querySelectorAll(controls)].filter(vis);
+    if(a.length!==1)return result('field_not_unique',{field:key});
+    f[key]=a[0];
+  }
+  if(f.supplier.tagName!=='SELECT' ||
+     Object.entries(f).some(([key,e])=>key!=='supplier'&&
+      !['INPUT','TEXTAREA'].includes(e.tagName)))
+    return result('unsupported_field_type');
+  if(state.newRow&&state.newRow!==row)return result('new_row_identity_changed');
+  if(state.fields&&Object.keys(f).some(k=>state.fields[k]!==f[k]))
+    return result('new_row_controls_changed');
+  state.newRow=row;state.fields=f;
+  const meta=Object.fromEntries(Object.entries(f).map(([k,e])=>[k,{
+    tag:e.tagName.toLowerCase(),name:(e.name||'').replace(/\[\d+\]/g,'[ROW_ID]').replace(/\d{5,}/g,'[ID]').slice(0,140),
+    type:e.getAttribute('type'),read_only:Boolean(e.readOnly),
+    disabled:Boolean(e.disabled),editable:writable(e)
+  }]));
+  const matches=[...f.supplier.options].filter(o=>!o.disabled&&clean(o.value)&&
+    norm(o.textContent)===norm(request.supplier));
+  const report={added_visible_rows:1,existing_rows_unchanged:true,
+    row_ordinal:current.indexOf(row)+1,fields:meta,supplier_options:f.supplier.options.length,
+    exact_supplier_matches:matches.length};
+  const baseValid=e=>writable(e)&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA');
+  const set=(e,v)=>{
+    if(!writable(e))return false;
+    e.value=String(v);
+    for(const type of ['input','change','keyup','blur']){
+      e.dispatchEvent(new Event(type,{bubbles:true}));
+    }
+    return true;
+  };
+  if(request.command==='prepare'){
+    if(clean(f.description.value)||
+       ['rate','payable','vat','total','commission','selling'].some(k=>
+          clean(f[k].value)&&amount(f[k])!=='0.00'))
+      return result('new_row_not_blank',report);
+    if(!['description','quantity','rate','vat'].every(k=>baseValid(f[k]))||
+       !writable(f.supplier)||!(baseValid(f.commission)||baseValid(f.selling)))
+      return result('required_fields_not_editable',report);
+    if(matches.length!==1)return result('exact_supplier_not_available',report);
+    if(!request.invoice||clean(request.invoice)!==request.invoice||
+       /[\r\n\x00-\x1f]/.test(request.invoice)||
+       (f.description.maxLength>=0&&request.invoice.length>f.description.maxLength))
+      return result('invoice_reference_not_supported',report);
+    state.prepared=true;
+    return result('row_fields_verified',report);
+  }
+  if(!state.prepared||matches.length!==1)return result('draft_not_prepared',report);
+  const plan=request.plan||{};
+  if(!/^[0-9]{1,12}\.\d{2}$/.test(plan.buying||'')||
+     !/^[0-9]{1,12}\.\d{2}$/.test(plan.selling||'')||
+     !/^-?[0-9]{1,12}\.\d{2}$/.test(plan.commission||'')||
+     Number(plan.buying)<=0||Number(plan.selling)>Number(plan.buying)||
+     Math.round(Number(plan.selling)*100)-Math.round(Number(plan.buying)*100)!==Math.round(Number(plan.commission)*100))
+    return result('invalid_preview_plan',report);
+  if(request.command==='fill_base'){
+    if(!set(f.supplier,matches[0].value)||!set(f.description,request.invoice)||
+       !set(f.quantity,'1')||!set(f.rate,plan.buying)||!set(f.vat,'0.00'))
+      return result('base_fill_failed',report);
+    state.baseFilled=true;
+    return result('base_filled',report);
+  }
+  if(!state.baseFilled)return result('base_not_filled',report);
+  if(request.command==='fill_payable'){
+    if(amount(f.payable)!==plan.buying&&writable(f.payable))set(f.payable,plan.buying);
+    return result('payable_checked',report);
+  }
+  if(request.command==='fill_commission'){
+    if(writable(f.commission))set(f.commission,plan.commission);
+    return result('commission_checked',report);
+  }
+  if(request.command==='fill_selling'){
+    if(amount(f.selling)!==plan.selling&&writable(f.selling))set(f.selling,plan.selling);
+    return result('selling_checked',report);
+  }
+  if(request.command==='verify'){
+    const actual=Object.fromEntries(['quantity','rate','payable','vat','total','commission','selling'].map(k=>[k,amount(f[k])]));
+    const supplierVerified=f.supplier.selectedOptions.length===1&&
+      norm(f.supplier.selectedOptions[0].textContent)===norm(request.supplier)&&
+      f.supplier.value===matches[0].value;
+    const referenceVerified=clean(f.description.value)===request.invoice;
+    const ok=supplierVerified&&referenceVerified&&actual.quantity==='1.00'&&
+      actual.rate===plan.buying&&actual.payable===plan.buying&&actual.vat==='0.00'&&
+      actual.total===plan.buying&&actual.commission===plan.commission&&actual.selling===plan.selling;
+    return result(ok?'draft_values_verified':'draft_values_mismatch',{
+      ...report,reference_verified:referenceVerified,supplier_verified:supplierVerified,actual
+    });
+  }
+  return result('unsupported_command');
+}
+"""
+
+OTHERS_PROBE_VERSION = "others-draft-preflight-v1"
+
+def others_preview_plan(row, raw, repeated_folder=False):
+    """Only derive a provisional positive delta from a reconciled folder."""
+    if repeated_folder or not isinstance(raw, dict) or not raw.get("verified"):
+        return None
+    surface=raw.get("action_surface")
+    if not isinstance(surface,dict):
+        return None
+    target=surface.get("target_section")
+    if target not in ("hotel","tickets","transport","visa","others"):
+        return None
+    tables=surface.get("service_tables")
+    if not isinstance(tables,list):
+        return None
+    targets=[t for t in tables if t.get("section")==target]
+    others=[t for t in tables if t.get("section")=="others"]
+    if len(targets)>1 or len(others)!=1:
+        return None
+    if targets and (targets[0].get("candidate") is not None or
+                    targets[0].get("unlocked_populated_rows")!=0):
+        return None
+    sections=raw.get("sections",{})
+    if not sections or any(s.get("ambiguous") or s.get("matched_unlocked")!=0
+                           for s in sections.values()):
+        return None
+    d=result_for(row,raw,False).get("details",{})
+    if not d.get("historical_credit_notes_verified") or not raw.get("booked_by"):
+        return None
+    try:
+        base=BASES.get(raw.get("prefix"))
+        amount=money(row["source_amount"])
+        target_amount=money(d["target_in_base"])
+        balance=money(d["available_balance_observed"])
+        net=money(d["verified_net_buying"])
+        delta=target_amount-net
+        if base is None or amount<=0 or target_amount<=0 or delta<=0:
+            return None
+        selling=min(delta,max(balance,Decimal("0.00")))
+        return {"base_currency":base,"buying":str(delta),
+                "selling":str(selling),"commission":str(selling-delta),
+                "loss_approval_required":selling<delta}
+    except (KeyError,ValueError,InvalidOperation,TypeError):
+        return None
+
+
+async def probe_others_draft(page, row, job, raw, repeated_folder=False):
+    """Add and fill exactly one new row offline, then destroy the page.
+
+    Never save the booking, select a closing checkbox, set the closing date,
+    or submit a closing. No raw supplier IDs or page content leave the probe.
+    """
+    report={"version":OTHERS_PROBE_VERSION,"status":"not_applicable",
+            "can_post":False,"save_attempted":False}
+    plan=others_preview_plan(row,raw,repeated_folder)
+    if plan is None:
+        return report
+    folder=row["folder"]
+    u=urlparse(page.url)
+    if (u.scheme!="https" or u.hostname not in HOSTS or u.port is not None
+            or u.username or u.password or u.path.rstrip("/")!=f"/{folder}/manage-booking"):
+        return dict(report,status="folder_not_verified")
+    report["planned_amounts"]=plan
+    if page.context.service_workers:
+        return dict(report,status="service_worker_present")
+    if await page.locator(DATE).count() or await page.locator(SUBMIT).count():
+        return dict(report,status="dialog_already_open")
+    trigger=page.locator("button:visible").filter(has_text=re.compile(r"^\s*Add More Others\s*$",re.I))
+    if await trigger.count()!=1 or not await trigger.is_enabled():
+        return dict(report,status="add_button_not_verified")
+    invoice=row.get("supplier_invoice")
+    supplier=job.get("supplier")
+    if not isinstance(invoice,str) or not invoice.strip() or not isinstance(supplier,str) or not supplier.strip():
+        return dict(report,status="missing_supplier_or_reference")
+    req={"folder":folder,"invoice":invoice,"supplier":supplier,"plan":plan}
+    ctx=page.context
+    safe_to_restore=False
+    await ctx.set_offline(True)
+    try:
+        async def block(route):
+            await route.abort()
+        await page.route("**/*",block)
+        try:
+            async def command(name):
+                result=await asyncio.wait_for(page.evaluate(OTHERS_DRAFT_DOM,dict(req,command=name)),timeout=5)
+                if not isinstance(result,dict):
+                    raise ValueError("Invalid draft diagnostic")
+                return result
+            baseline=await command("capture")
+            if baseline.get("status")!="captured":
+                return dict(report,**baseline)
+            await trigger.click(timeout=3000)
+            # Local template creation may be asynchronous. No request can
+            # reach TRM while the context is offline and all routes abort.
+            prepared={}
+            for _ in range(5):
+                await asyncio.sleep(.25)
+                prepared=await command("prepare")
+                if prepared.get("status")!="new_row_not_unique":
+                    break
+            if prepared.get("status")!="row_fields_verified":
+                return dict(report,**prepared)
+            for name,expected in (("fill_base","base_filled"),
+                                  ("fill_payable","payable_checked"),
+                                  ("fill_commission","commission_checked"),
+                                  ("fill_selling","selling_checked")):
+                step=await command(name)
+                if step.get("status")!=expected:
+                    return dict(report,**step)
+                await asyncio.sleep(.35)
+            return dict(report,**await command("verify"))
+        except Exception:
+            return dict(report,status="draft_probe_failed")
+        finally:
+            # Destroy the unsaved row (and all page state) BEFORE going online.
+            try:
+                await page.goto("about:blank",timeout=3000)
+            except Exception:
+                await page.close(run_before_unload=False)
+            if not page.is_closed() and page.url!="about:blank":
+                await page.close(run_before_unload=False)
+            safe_to_restore=page.is_closed() or page.url=="about:blank"
+            if not safe_to_restore:
+                raise RuntimeError("Could not safely discard draft")
+            if not page.is_closed():
+                await page.unroute("**/*",block)
+    finally:
+        if safe_to_restore:
+            await ctx.set_offline(False)
+        else:
+            # Do not resume connectivity with any unsaved draft present.
+            await ctx.close()
+
+
+
+async def inspect(page, row, job, include_action_surface=False, repeated_folder=False):
     folder = row["folder"]
     if not isinstance(folder, str) or not re.fullmatch(r"[0-9]{1,30}", folder):
         return None
@@ -944,18 +1234,28 @@ async def inspect(page, row, job, include_action_surface=False):
                     raw["action_surface"] = {"status": "probe_failed"}
                 try:
                     surface = raw["action_surface"]
-                    surface["dialog_probe"] = await probe_closing_dialog(page, folder, surface)
+                    surface["others_draft_probe"] = await probe_others_draft(page,row,job,raw,repeated_folder)
                 except Exception:
-                    raw["action_surface"]["dialog_probe"] = {
-                        "version": DIALOG_PROBE_VERSION,
-                        "status": "dialog_probe_failed", "can_post": False}
+                    raw["action_surface"]["others_draft_probe"] = {
+                        "version": OTHERS_PROBE_VERSION,
+                        "status": "draft_probe_failed", "can_post": False}
+                # An actual Others attempt destroys the unsaved document. The
+                # prior Visa-only probe runs only if no Others attempt did so.
+                if not page.is_closed() and page.url != "about:blank":
+                    try:
+                        surface = raw["action_surface"]
+                        surface["dialog_probe"] = await probe_closing_dialog(page, folder, surface)
+                    except Exception:
+                        raw["action_surface"]["dialog_probe"] = {
+                            "version": DIALOG_PROBE_VERSION,
+                            "status": "dialog_probe_failed", "can_post": False}
         return raw
     except Exception:
         return None
 
 
 async def run_closing_scan(queue, env, invoice_posting_enabled):
-    print(f"TRM closing scanner version: {SCANNER_VERSION}; {DIALOG_PROBE_VERSION}", flush=True)
+    print(f"TRM closing scanner version: {SCANNER_VERSION}; {DIALOG_PROBE_VERSION}; {OTHERS_PROBE_VERSION}", flush=True)
     job = await queue.call("spms_trm_closing_worker_claim")
     if job is None:
         print("No eligible closing scan.", flush=True)
@@ -987,6 +1287,7 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
 
                 await page.route("**/*", read_only)
                 counts = Counter((r["folder"], norm(r["supplier_invoice"])) for r in rows)
+                folder_counts = Counter(r["folder"] for r in rows)
                 deadline = asyncio.get_running_loop().time() + 12*60
                 results = []
                 for index, row in enumerate(rows):
@@ -999,7 +1300,8 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                         # Only sample the first five supplier payment rows,
                         # keeping action metadata bounded on large batches.
                         raw = await inspect(page, row, job,
-                            include_action_surface=index < 5 and job["mode"] == "supplier_payment")
+                            include_action_surface=index < 5 and job["mode"] == "supplier_payment",
+                            repeated_folder=folder_counts[row["folder"]] > 1)
                         if isinstance(raw, dict) and raw.get("verified"):
                             raw["agent_lookup_diagnostic"] = dict(lookup_stats)
                         result = result_for(row, raw, counts[(row["folder"], norm(row["supplier_invoice"]))] > 1)
