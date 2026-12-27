@@ -1,0 +1,410 @@
+"""Controlled positive zero-loss Others closing pilot.
+
+Explicit admin queue + separate closing posting flag. No retry after any
+possible write. Only the authorized form POST and exact modal POST may leave
+the page. Never print raw request bodies, browser errors or record content.
+"""
+import asyncio
+import re
+import tempfile
+from collections import Counter
+from datetime import date, datetime
+from email import policy
+from email.parser import BytesParser
+from urllib.parse import parse_qsl, urlparse, urljoin
+
+from trm_browser import BrowserManager
+from closing_scan import (
+    ORIGIN, HOSTS, DATE, SUBMIT, TRIGGER, READ_ACTION_SURFACE, OTHERS_DRAFT_DOM,
+    inspect, money, others_preview_plan, result_for, handle_read_only_route
+)
+
+VERSION="closing-live-pilot-v1"
+
+def valid_url(url,folder,allow_ajax=False):
+    try:
+        u=urlparse(url)
+        return (u.scheme=="https" and u.hostname in HOSTS and
+            u.port is None and not any((u.username,u.password,u.query,u.fragment)) and
+            (u.path.rstrip("/")==f"/{folder}/manage-booking" or
+             (allow_ajax and u.path=="/ajax.php")))
+    except ValueError:
+        return False
+
+def posted_pairs(request):
+    """Decode bounded form data only. Do not log or return it outside memory."""
+    try:
+        body=request.post_data_buffer
+        if not isinstance(body,bytes) or not 0<len(body)<=2_000_000:
+            return None
+        ct=request.headers.get("content-type","")
+        if ct.split(";",1)[0].strip().lower()=="application/x-www-form-urlencoded":
+            return parse_qsl(body.decode("utf-8"),keep_blank_values=True,
+                             encoding="utf-8",errors="strict",max_num_fields=20000)
+        if ct.lower().startswith("multipart/form-data;") and "\n" not in ct and "\r" not in ct:
+            msg=BytesParser(policy=policy.default).parsebytes(
+                ("Content-Type: "+ct+"\r\nMIME-Version: 1.0\r\n\r\n").encode()+body)
+            if not msg.is_multipart():return None
+            pairs=[]
+            for part in msg.iter_parts():
+                key=part.get_param("name",header="content-disposition")
+                if not isinstance(key,str) or not key or len(pairs)>=20000:return None
+                raw=part.get_payload(decode=True)
+                if part.get_filename() is not None:
+                    if part.get_filename() or raw:return None
+                    value=""
+                else:value=raw.decode("utf-8")
+                pairs.append((key,value))
+            return pairs
+    except Exception:
+        return None
+    return None
+
+def matches_save(request,folder,snapshot):
+    if not valid_url(request.url,folder,True) or request.url.rstrip("/")!=snapshot["action"].rstrip("/"):
+        return False
+    actual=posted_pairs(request)
+    if actual is None:return False
+    found=Counter(actual)
+    return any(found==Counter(tuple(p) for p in form) for form in snapshot["forms"])
+
+def matches_close(request,folder,selection):
+    if not valid_url(request.url,folder,True):return False
+    pairs=posted_pairs(request)
+    if pairs is None:return False
+    fields={}
+    for k,v in pairs:
+        fields.setdefault(k,[]).append(v)
+    name=selection["checkbox_name"]
+    if fields.get(name)!=[selection["checkbox_value"]] or fields.get("closing_date")!=[selection["date_value"]]:
+        return False
+    if any(k in fields for k in selection["other_checkbox_names"]):return False
+    # Only the one selected closing item plus simple metadata. If the live
+    # site uses another encoding, fail closed for operator review.
+    allowed={name,"closing_date","h","folder","folder_id","folderId","folderClosing","csrf_token","_token"}
+    if set(fields)-allowed or any(len(v)!=1 for v in fields.values()):return False
+    return all(fields[k]==[folder] for k in ("folder","folder_id","folderId") if k in fields)
+
+class NetworkGuard:
+    def __init__(self,folder):
+        self.folder=folder;self.phase="read";self.snapshot=None
+        self.accepted=False;self.response_status=None;self.stats=Counter()
+    def arm(self,phase,snapshot):
+        self.phase=phase;self.snapshot=snapshot;self.accepted=False;self.response_status=None
+    async def route(self,route):
+        req=route.request
+        if self.phase=="offline":
+            await route.abort();return
+        if self.phase in ("save","close") and not self.accepted:
+            try:
+                same_page=valid_url(req.frame.url,self.folder)
+                match=(matches_save(req,self.folder,self.snapshot) if self.phase=="save"
+                    else matches_close(req,self.folder,self.snapshot))
+                if req.method=="POST" and same_page and match:
+                    # Mark accepted BEFORE a single attempted POST; no automatic repeat.
+                    self.accepted=True
+                    response=await route.fetch(max_redirects=0,max_retries=0,timeout=15000)
+                    self.response_status=response.status
+                    try:
+                        redirect=response.headers.get("location")
+                        if (response.status in (307,308) or
+                            (redirect and not valid_url(urljoin(req.url,redirect),self.folder,True))):
+                            await route.fulfill(status=409,body="Redirect blocked for review")
+                        else:await route.fulfill(response=response)
+                    finally:await response.dispose()
+                    return
+            except Exception:
+                pass
+            await route.abort();return
+        await handle_read_only_route(route,self.folder,self.stats)
+    def read_mode(self):
+        self.phase="read";self.snapshot=None
+
+FORM_BASELINE=r"""() => {
+ const b=document.querySelector('button#submitHandle[name="folderData"]');
+ if(!b?.form||b.disabled||b.type!=='submit')return false;
+ const controls=[...b.form.querySelectorAll('input[name],select[name],textarea[name]')];
+ if(controls.length>20000)return false;
+ window.__spmsLiveFormBaseline={form:b.form,controls:controls.map(e=>({
+    element:e,name:e.name,value:e.value,checked:e.checked,disabled:e.disabled,readOnly:e.readOnly
+ }))};
+ return true;
+}"""
+
+SAVE_FORM=r"""() => {
+ const st=window.__spmsOthersDraftV1, b=document.querySelector('button#submitHandle[name="folderData"]');
+ const visible=e=>e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible';
+ if(!st?.prepared||!st?.newRow||!visible(b)||b.disabled||b.type!=='submit'||!b.form||
+     b.form.method.toLowerCase()!=='post'||!b.form.contains(st.newRow))return null;
+ const form=b.form, baseline=window.__spmsLiveFormBaseline;
+ if(!baseline||baseline.form!==form||baseline.controls.some(o=>
+    !form.contains(o.element)||o.element.name!==o.name||o.element.value!==o.value||
+    o.element.checked!==o.checked||o.element.disabled!==o.disabled||o.element.readOnly!==o.readOnly))return null;
+ const clean=fd=>{const pairs=[];for(const [k,v] of fd.entries()){
+    if(typeof v==='string')pairs.push([k,v.replace(/\r?\n/g,'\r\n')]);
+    else if(!v.name&&!v.size)pairs.push([k,'']);
+    else return null;
+ }return pairs};
+ const f=clean(new FormData(form,b)),g=clean(new FormData(form));
+ if(!f||!g||f.length>20000)return null;
+ // Every required control must participate in the form submission.
+ for(const e of Object.values(st.fields||{})){
+   if(!e.name||e.form!==form||e.disabled||!f.some(([k,v])=>k===e.name&&v===e.value))return null;
+ }
+ return {action:form.action,forms:[f,g]};
+}"""
+
+FIND_SERVICE=r"""req => {
+ const clean=v=>String(v??'').replace(/\s+/g,' ').trim(),norm=v=>clean(v).toUpperCase();
+ const visible=e=>Boolean(e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible');
+ const wanted=['X','DESCRIPTION','QTY','RATE','PAYABLE','VAT','TOTAL','COMM.','SELL','SUPPLIER'];
+ const headers=t=>[...t.querySelectorAll('thead tr:last-child th')].map(c=>norm(c.innerText).replace(/\*/g,'').trim().replace(/^SUPLIER$/,'SUPPLIER'));
+ const tables=[...document.querySelectorAll('table')].filter(t=>visible(t)&&JSON.stringify(headers(t))===JSON.stringify(wanted));
+ if(tables.length!==1)return null;
+ const ctl=c=>{const a=[...c.querySelectorAll('input:not([type=hidden]):not([type=button]):not([type=submit]),select,textarea')].filter(visible);return a.length===1?a[0]:null};
+ const value=c=>{const e=ctl(c);return clean(e?(e.tagName==='SELECT'?e.selectedOptions[0]?.textContent:e.value):c.innerText)};
+ const found=[];
+ for(const row of [...tables[0].tBodies].flatMap(b=>[...b.rows]).filter(visible)){
+   if(row.cells.length!==wanted.length||norm(value(row.cells[1]))!==norm(req.invoice)||
+      norm(value(row.cells[9]))!==norm(req.supplier))continue;
+   const lock=Boolean(row.querySelector('.lockedEntry,.ti-lock-check,[title="Item is Closed and Locked"]'));
+   if(lock!==req.locked)continue;
+   const names=[...row.querySelectorAll('input[name],select[name],textarea[name]')].map(e=>e.name);
+   const ids=[...new Set(names.map(n=>n.match(/^[A-Za-z_]+\[([0-9]{1,20})\]\[[A-Za-z_]+\]$/)?.[1]).filter(Boolean))];
+   if(ids.length!==1||(!lock&&!row.querySelector('button.removeRowRecord,button.removeRow,button.bg-danger')))return null;
+   if(req.key&&ids[0]!==req.key)continue;
+   found.push({key:ids[0],buying:value(row.cells[6]),selling:value(row.cells[8]),commission:value(row.cells[7])});
+ }
+ return found.length===1?found[0]:null;
+}"""
+
+RECORDS=r"""() => {
+ const clean=v=>String(v??'').replace(/\s+/g,' ').trim();
+ const visible=e=>Boolean(e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible');
+ const hdr=t=>[...t.querySelectorAll('thead tr:last-child th')].map(c=>clean(c.innerText).toUpperCase());
+ const ts=[...document.querySelectorAll('table')].filter(t=>visible(t)&&
+   ['REC#','CLOSING DATE','BUYING','SELLING','COMMISSION'].every(h=>hdr(t).includes(h)));
+ if(ts.length!==1)return null;
+ const h=hdr(ts[0]),result=[];
+ for(const r of [...ts[0].tBodies].flatMap(b=>[...b.rows]).filter(visible)){
+   const get=k=>clean(r.cells[h.indexOf(k)]?.innerText);
+   const id=get('REC#').replace(/^#\s*/,'');
+   if(!id&&(!clean(r.innerText)||/^no\s+(?:records|data)/i.test(clean(r.innerText))))continue;
+   if(r.cells.length!==h.length||!/^[-A-Za-z0-9/]{1,80}$/.test(id)||!/[0-9]/.test(id))return null;
+   result.push({record_number:id,date:get('CLOSING DATE'),buying:get('BUYING'),selling:get('SELLING'),commission:get('COMMISSION')});
+ }
+ if(new Set(result.map(r=>r.record_number)).size!==result.length)return null;
+ return result;
+}"""
+
+SELECT_DIALOG=r"""req => {
+ const clean=v=>String(v??'').replace(/\s+/g,' ').trim(),norm=v=>clean(v).toUpperCase();
+ const visible=e=>Boolean(e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible');
+ const all=[...document.querySelectorAll('input.itemClose')];
+ if(all.some(e=>e.checked))return null;
+ const matching=[];
+ for(const e of all.filter(visible)){
+   if(!new RegExp('^[A-Za-z_]+\\['+req.key+'\\]$').test(e.name)||e.disabled)continue;
+   const row=e.closest('tr'),table=e.closest('table');
+   const h=[...(table?.querySelectorAll('thead tr:last-child th')||[])].map(c=>norm(c.innerText).replace(/\*/g,'').trim().replace(/^SUPLIER$/,'SUPPLIER'));
+   const get=(...k)=>clean(row?.cells[h.findIndex(x=>k.includes(x))]?.innerText);
+   if(!h.includes('DESCRIPTION')||norm(get('DESCRIPTION'))!==norm(req.invoice)||
+      norm(get('SUPPLIER'))!==norm(req.supplier))continue;
+   matching.push({e,buying:get('BUYING'),selling:get('SELL','SELLING'),commission:get('COMMISSION','COMM.')});
+ }
+ if(matching.length!==1)return null;
+ const item=matching[0],d=[...document.querySelectorAll('input[name="closing_date"]')].filter(visible);
+ const s=[...document.querySelectorAll('button[name="folderClosing"]')].filter(visible);
+ if(d.length!==1||d[0].disabled||d[0].readOnly||s.length!==1||s[0].disabled)return null;
+ const date=d[0],iso=req.date;
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(iso))return null;
+ if(req.command==='inspect')return {buying:item.buying,selling:item.selling,commission:item.commission};
+ if(req.command!=='select')return null;
+ if(date.type==='date'){date.value=iso;if(date.value!==iso)return null;}
+ else if(window.jQuery&&window.jQuery.fn.datepicker&&date.classList.contains('hasDatepicker')){
+   const [y,m,day]=iso.split('-').map(Number),dp=window.jQuery(date);
+   dp.datepicker('setDate',new Date(y,m-1,day));
+   const selected=dp.datepicker('getDate');
+   if(!selected||selected.getFullYear()!==y||selected.getMonth()!==m-1||selected.getDate()!==day)return null;
+ }else return null;
+ date.dispatchEvent(new Event('change',{bubbles:true}));
+ if(!clean(date.value))return null;
+ item.e.checked=true;item.e.dispatchEvent(new Event('change',{bubbles:true}));
+ if(all.filter(e=>e.checked).length!==1||!item.e.checked)return null;
+ return {checkbox_name:item.e.name,checkbox_value:item.e.value,date_value:date.value,
+   other_checkbox_names:[...new Set(all.filter(e=>e!==item.e).map(e=>e.name).filter(Boolean))],
+   buying:item.buying,selling:item.selling,commission:item.commission};
+}"""
+
+def amounts_match(observed,plan):
+    try:return isinstance(observed,dict) and all(money(observed[k])==money(plan[k]) for k in ("buying","selling","commission"))
+    except (KeyError,ValueError,TypeError,ArithmeticError):return False
+
+def closing_date_matches(value,iso):
+    for fmt in ("%Y-%m-%d","%a %b %d, %Y","%b %d, %Y","%d-%b-%Y","%d %b %Y","%d-%m-%Y"):
+        try:
+            if datetime.strptime(value,fmt).date().isoformat()==iso:return True
+        except (ValueError,TypeError):pass
+    return False
+
+def verify_new_record(before,after,plan):
+    if not isinstance(before,list) or not isinstance(after,list):return None
+    old={r["record_number"]:r for r in before}
+    new={r["record_number"]:r for r in after}
+    if len(old)!=len(before) or len(new)!=len(after) or any(new.get(k)!=v for k,v in old.items()):
+        return None
+    additions=[r for k,r in new.items() if k not in old]
+    if len(additions)!=1:return None
+    r=additions[0]
+    return r["record_number"] if amounts_match(r,plan) and closing_date_matches(r["date"],plan["closing_date"]) else None
+
+async def stage(queue,job,name,key=None):
+    r=await queue.call("spms_trm_closing_live_stage",p_job_id=job["id"],p_lease_id=job["lease_id"],p_stage=name,p_service_key=key)
+    if r!={"ok":True,"status":name}:raise ValueError("Live intent not confirmed")
+
+async def finish(queue,job,status,message,number=None):
+    r=await queue.call("spms_trm_closing_live_finish",p_job_id=job["id"],p_lease_id=job["lease_id"],
+                       p_status=status,p_message=message,p_record_number=number)
+    if not isinstance(r,dict) or r.get("job_id")!=job["id"] or r.get("status")!=status:
+        raise ValueError("Live result not confirmed")
+
+async def fresh(page,row,job):
+    raw=await inspect(page,row,job)
+    if not isinstance(raw,dict) or not raw.get("verified"):raise ValueError("Folder not verified")
+    raw["action_surface"]=await page.evaluate(READ_ACTION_SURFACE,
+        {"folder":row["folder"],"invoice":row["supplier_invoice"],"supplier":job["supplier"],"payment_for":row["payment_for"]})
+    return raw
+
+async def populate_draft(page,row,job,plan):
+    req={"folder":row["folder"],"invoice":row["supplier_invoice"],"supplier":job["supplier"],"plan":plan}
+    trigger=page.locator("button:visible").filter(has_text=re.compile(r"^\s*Add More Others\s*$",re.I))
+    if await trigger.count()!=1 or not await trigger.is_enabled():raise ValueError("Add Others not verified")
+    async def command(name,expected):
+        result=await asyncio.wait_for(page.evaluate(OTHERS_DRAFT_DOM,dict(req,command=name)),5)
+        if not isinstance(result,dict) or result.get("status")!=expected:raise ValueError("Draft preflight mismatch")
+    if await page.evaluate(FORM_BASELINE) is not True:raise ValueError("Original form not verified")
+    await command("capture","captured")
+    await trigger.click(timeout=3000)
+    await asyncio.sleep(1)
+    for name,expected in [("prepare","row_fields_verified"),("fill_base","base_filled"),
+        ("fill_payable","payable_checked"),("fill_commission","commission_checked"),("fill_selling","selling_checked"),
+        ("verify","draft_values_verified")]:
+        await command(name,expected);await asyncio.sleep(.3)
+    snapshot=await page.evaluate(SAVE_FORM)
+    if not isinstance(snapshot,dict) or not valid_url(snapshot.get("action",""),row["folder"],True):
+        raise ValueError("Save form not verified")
+    return snapshot
+
+async def process_live(queue,job,browser):
+    row=job["row"];approved=job["plan"];folder=row["folder"]
+    if not re.fullmatch(r"[0-9]{1,30}",folder):raise ValueError("Invalid folder")
+    date.fromisoformat(approved["closing_date"])
+    guard=NetworkGuard(folder);page=await browser.context.new_page()
+    write_intent=False
+    try:
+        if page.context.service_workers:raise ValueError("Service worker prevents safe routing")
+        await page.route("**/*",guard.route)
+        raw=await fresh(page,row,job)
+        plan=others_preview_plan(row,raw)
+        d=result_for(row,raw)["details"]
+        if (not plan or plan["loss_approval_required"] or not amounts_match(plan,approved)
+            or plan["base_currency"]!=approved["base_currency"] or raw["booked_by"]!=approved["salesperson"]
+            or money(d["target_in_base"])!=money(approved["target"])
+            or money(d["verified_net_buying"])!=money(approved["net_existing"])
+            or money(d["available_balance_observed"])!=money(approved["available_balance"])):
+            raise ValueError("Fresh calculation differs from approval")
+        before=await page.evaluate(RECORDS)
+        if not isinstance(before,list):raise ValueError("Closing record history not verified")
+        guard.phase="offline";await page.context.set_offline(True)
+        snapshot=await populate_draft(page,row,job,plan)
+        # The following durable intent authorizes at most one exact save POST.
+        await stage(queue,job,"saving")
+        write_intent=True
+        guard.arm("save",snapshot);await page.context.set_offline(False)
+        await page.locator('button#submitHandle[name="folderData"]:visible').click(timeout=5000)
+        for _ in range(30):
+            if guard.accepted and guard.response_status is not None:break
+            await asyncio.sleep(.5)
+        if not guard.accepted or guard.response_status not in (200,201,302,303):
+            raise ValueError("Save acknowledgement not confirmed")
+        guard.read_mode()
+        raw=await fresh(page,row,job)
+        check=result_for(row,raw)["details"]
+        if money(check["verified_net_buying"])!=money(approved["net_existing"]):
+            raise ValueError("Existing closed amount changed after save")
+        if raw.get("sections",{}).get("others",{}).get("matched_unlocked")!=1:
+            raise ValueError("Saved Others row not unique")
+        req={"invoice":row["supplier_invoice"],"supplier":job["supplier"],"locked":False}
+        service=await page.evaluate(FIND_SERVICE,req)
+        if not amounts_match(service,plan):raise ValueError("Saved row values unverified")
+        key=service["key"]
+        if not re.fullmatch(r"[0-9]{1,20}",key):raise ValueError("Saved service identity not verified")
+        if await page.evaluate(RECORDS)!=before:raise ValueError("Closing history changed before closing")
+        await stage(queue,job,"saved",key)
+        # Open and prepare closing while offline. No uncontrolled request may post.
+        guard.phase="offline";await page.context.set_offline(True)
+        trigger=page.locator(TRIGGER+":visible")
+        if await trigger.count()!=1 or not await trigger.is_enabled():raise ValueError("Closing button not verified")
+        if await page.locator(DATE).count() or await page.locator(SUBMIT).count():raise ValueError("Unexpected open dialog")
+        await trigger.click(timeout=3000)
+        await page.locator(SUBMIT).wait_for(state="visible",timeout=5000)
+        dr=dict(req,key=key,date=approved["closing_date"])
+        observed=await page.evaluate(SELECT_DIALOG,dict(dr,command="inspect"))
+        if not amounts_match(observed,plan):raise ValueError("Modal row did not match saved entry")
+        selected=await page.evaluate(SELECT_DIALOG,dict(dr,command="select"))
+        if not amounts_match(selected,plan):raise ValueError("Modal selection not verified")
+        # Durable closing intent BEFORE the one possible closing POST.
+        await stage(queue,job,"closing",key)
+        guard.arm("close",selected);await page.context.set_offline(False)
+        await page.locator(SUBMIT).click(timeout=5000)
+        for _ in range(30):
+            if guard.accepted and guard.response_status is not None:break
+            await asyncio.sleep(.5)
+        if not guard.accepted or guard.response_status not in (200,201,302,303):
+            raise ValueError("Closing acknowledgement not confirmed")
+        guard.read_mode()
+        raw=await fresh(page,row,job)
+        check=result_for(row,raw)["details"]
+        locked=await page.evaluate(FIND_SERVICE,dict(req,key=key,locked=True))
+        if not amounts_match(locked,plan) or money(check["verified_net_buying"])!=money(approved["target"]):
+            raise ValueError("Locked service or net buying not verified")
+        number=verify_new_record(before,await page.evaluate(RECORDS),approved)
+        if not number:raise ValueError("New closing record not uniquely verified")
+        await finish(queue,job,"created","Verified exact locked service and new TRM closing record.",number)
+        return "created"
+    except Exception:
+        status="unknown" if write_intent else "needs_review"
+        message=("A live write may have occurred. Inspect TRM manually; never retry." if write_intent else
+                 "Live preflight blocked before save. No closing write was authorized.")
+        try:await finish(queue,job,status,message)
+        except Exception:print("Live job outcome not recorded; lease recovery required.",flush=True)
+        return status
+    finally:
+        # Discard even an unsaved offline form before returning.
+        try:await page.close(run_before_unload=False)
+        finally:
+            if page.is_closed():await browser.context.set_offline(False)
+            else:await browser.context.close()
+
+async def run_live_if_pending(queue,env,invoice_enabled):
+    job=await queue.call("spms_trm_closing_live_claim")
+    if job is None:return False
+    browser=None
+    with tempfile.TemporaryDirectory(prefix="trm-closing-live-") as work:
+        try:
+            browser=BrowserManager(work,headless=True)
+            status=await browser.login(env["TRM_USERNAME"],env["TRM_PASSWORD"])
+            if not status.get("connected"):raise ValueError("TRM login not verified")
+            await queue.heartbeat("authenticated",invoice_enabled)
+            result=await process_live(queue,job,browser)
+            print(VERSION+": "+result,flush=True)
+        except Exception:
+            # If processing reached an intent, do not overwrite that status.
+            # SQL accepts needs_review only while verifying.
+            try:await finish(queue,job,"needs_review","Live pilot stopped before write or requires lease review.")
+            except Exception:print("Live pilot requires manual review.",flush=True)
+        finally:
+            if browser:
+                try:await browser.close()
+                except Exception:pass
+    return True
