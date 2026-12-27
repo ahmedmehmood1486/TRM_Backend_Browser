@@ -1755,3 +1755,4 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
         except Exception:
             print("Closing scan outcome not recorded; lease recovery required.", flush=True)
         raise RuntimeError("Closing scan failed; sensitive browser details withheld.") from None
+
