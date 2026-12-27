@@ -13,7 +13,7 @@ ORIGIN = "https://travelresourcemanager.com"
 HOSTS = {"travelresourcemanager.com", "www.travelresourcemanager.com"}
 BASES = {"TL": "GBP", "BT": "GBP", "CA": "CAD", "ML": "USD"}
 CENT = Decimal("0.01")
-SCANNER_VERSION = "closing-scan-v7"
+SCANNER_VERSION = "closing-scan-v8"
 
 # No field writes, button clicks or form submission. Only inspect the current DOM.
 READ_FOLDER = r"""(request) => {
@@ -257,7 +257,14 @@ READ_CREDIT_HISTORY = r"""(request) => {
        !values[0] || !values[1] || !values[2] || !values[3]){
       out.structural_issues++;continue;
     }
-    const supplierMatch=norm(values[2])===norm(request.supplier);
+    const supplierName=norm(values[2]), requestedSupplier=norm(request.supplier);
+    const supplierMatch=supplierName===requestedSupplier;
+    // Exclude only unlocked notes with a recognizable different supplier.
+    // Blank, numeric-only and placeholder labels are not proof of ownership.
+    const namedSupplier=t=>Boolean(t && /[A-Z]/i.test(t) &&
+      !/^(?:(?:PLEASE\s+)?(?:SELECT|CHOOSE)\b|NONE$|N\/A$|NA$|UNKNOWN$|UNDEFINED$|NULL$|NIL$|NOT SELECTED$|NOT AVAILABLE$|UNASSIGNED$|SUPPLIER$)/i.test(t));
+    const otherSupplierIdentified=!supplierMatch &&
+      namedSupplier(supplierName) && namedSupplier(requestedSupplier);
     // The observed AIR TICKET summary explicitly contains a TKT NO line.
     // Hotel and visa summaries did not expose an invoice reference.
     // Never guess from passenger, hotel, dates, or a substring.
@@ -270,6 +277,7 @@ READ_CREDIT_HISTORY = r"""(request) => {
       refs.length===1 && norm(request.invoice) && refs[0]===norm(request.invoice));
     out.visible_records++;
     out.rows.push({supplier_match:supplierMatch, reference_match:referenceMatch,
+      other_supplier_identified:otherSupplierIdentified,
       buying:values[3], locked:Boolean(r.querySelector(
         '.lockedEntry,.ti-lock-check,[title="Item is Closed and Locked"]'))});
   }
@@ -431,6 +439,9 @@ def credit_history_details(raw):
         "observed_matched_credit_buying": None,
         "observed_unresolved_credit_buying": None,
         "observed_total_refunds": None,
+        "excluded_unlocked_other_supplier_records": 0,
+        "excluded_unlocked_other_supplier_buying": "0.00",
+        "verification_scope": "requested_supplier_locked_history",
     }
     # Distinguish an intentionally omitted empty section from unverified,
     # hidden or partially loaded history. Operator-confirmed TRM behaviour.
@@ -462,17 +473,28 @@ def credit_history_details(raw):
         len(rows)!=result["visible_records"]):
         result["status"]="invalid_history_response"
         return result, False
-    total = matched = unresolved = Decimal("0.00")
+    total = matched = unresolved = excluded = Decimal("0.00")
     try:
         for row in rows:
             if not isinstance(row, dict) or any(type(row.get(k)) is not bool
                     for k in ("supplier_match","reference_match","locked")):
                 raise ValueError("Invalid history row")
             amount = money(row.get("buying"))
-            # The observed table displays positive refund magnitudes.
-            # Unexpected negative values or unlocked notes need investigation.
-            if amount < 0 or not row["locked"]:
-                raise ValueError("Unexpected refund sign or lock state")
+            # The displayed refund magnitude must still parse and be nonnegative.
+            if amount < 0:
+                raise ValueError("Unexpected refund sign")
+            if not row["locked"]:
+                # The operator confirmed that these unrelated unlocked
+                # records must be left alone. Exclude them from ALL totals
+                # used for the requested supplier. An unknown supplier or
+                # an unlocked note for this supplier still blocks planning.
+                if (row["supplier_match"] is False and
+                        row.get("other_supplier_identified") is True):
+                    excluded += amount
+                    result["excluded_unlocked_other_supplier_records"] += 1
+                    result["excluded_unlocked_other_supplier_buying"] = str(excluded)
+                    continue
+                raise ValueError("Unverified lock for requested or unknown supplier")
             total += amount
             if row["supplier_match"]:
                 result["same_supplier_records"] += 1
@@ -492,7 +514,10 @@ def credit_history_details(raw):
         result["status"]="same_supplier_reference_unresolved"
         return result, False
     result["status"]="history_verified"
-    result["verification_basis"]="parsed_credit_history"
+    result["verification_basis"]=(
+        "parsed_credit_history_excluding_unlocked_other_suppliers"
+        if result["excluded_unlocked_other_supplier_records"] else "parsed_credit_history"
+    )
     return result, True
 
 
@@ -595,6 +620,31 @@ def result_for(row, raw, repeated=False):
         result["message"] = "Credit history inspected; original locked buying needs verification."
     else:
         result["message"] = "Read-only net buying calculated; verify exact service and preview before posting."
+    # Surface the warning directly in the existing Status/Remarks column.
+    # A negative balance alone is not a reason to discard the row.
+    try:
+        balance = money(details["available_balance_observed"])
+        if balance < 0:
+            details["negative_available_balance"] = True
+            amount = money(row["source_amount"])
+            if amount < 0:
+                result["message"] += " Available balance is negative; direct credit-note rules apply."
+            elif (details["verified_net_buying"] is not None and
+                    details["target_in_base"] is not None):
+                delta = money(details["target_in_base"]) - money(details["verified_net_buying"])
+                if delta > 0:
+                    details["negative_balance_loss_preview"] = str(delta)
+                    result["message"] = (
+                        f"Available balance is negative ({base} {balance}); "
+                        f"can close with a loss of {base} {delta}. "
+                        "Loss approval and exact service row verification required."
+                    )
+            else:
+                result["message"] += " Available balance is negative; reconcile history before calculating loss."
+        else:
+            details["negative_available_balance"] = False
+    except (ValueError, InvalidOperation, TypeError):
+        pass
     return result
 
 
