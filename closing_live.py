@@ -1,7 +1,7 @@
 """Controlled positive zero-loss Others closing pilot.
 
 Explicit admin queue + separate closing posting flag. No retry after any
-possible write. Only the authorized form POST and exact modal POST may leave
+possible write. Only validated lookups, edit-lock requests and approved save/close POSTs may leave
 the page. Never print raw request bodies, browser errors or record content.
 """
 import asyncio
@@ -20,7 +20,7 @@ from closing_scan import (approved_supplier_id,
     prepare_existing_service, service_hash
 )
 
-VERSION="closing-live-group-v4-summary"
+VERSION="closing-live-group-v5-edit-lock"
 
 def valid_url(url,folder,allow_ajax=False):
     try:
@@ -86,9 +86,101 @@ def matches_close(request,folder,selection):
     if set(fields)-allowed or any(len(v)!=1 for v in fields.values()):return False
     return all(fields[k]==[folder] for k in ("folder","folder_id","folderId") if k in fields)
 
+# Only process_live can arm this phase. Never grant edit access during a scan.
+def matches_takeover(req, folder):
+    try:
+        if (req.method != "POST" or req.resource_type not in ("xhr", "fetch")
+                or req.frame.parent_frame is not None or not valid_url(req.frame.url, folder)
+                or not valid_url(req.url, folder, True)
+                or urlparse(req.url).netloc != urlparse(req.frame.url).netloc):
+            return False
+        pairs = posted_pairs(req)
+        if not pairs or len(pairs)>6 or len(dict(pairs))!=len(pairs):
+            return False
+        fields = dict(pairs)
+        for name in ("csrf_token","_token"):
+            fields.pop(name,None)
+        def canonical(name):
+            return name.lower().replace("_","").replace("-","")
+        operations = {"takeeditpermission","takeoverpermission","takeovereditpermission",
+                      "takefoldereditpermission","takeoverfolderpermission"}
+        keys = {"folder","folderid","folderno","foldernumber","id"}
+        if len(fields)==1:
+            name, value = next(iter(fields.items()))
+            return canonical(name) in operations and value==folder
+        return (len(fields)==2 and any(k in ("h","action","operation") and canonical(v) in operations
+                                       for k,v in fields.items())
+                and any(canonical(k) in keys and v==folder for k,v in fields.items()))
+    except Exception:
+        return False
+
+
+ACCESS_STATE=r"""() => {
+ const shown=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible';
+ const banner=[...document.querySelectorAll('.alert')].filter(e=>shown(e)&&
+    /record is opened in read[- ]only mode/i.test(e.innerText));
+ const links=[...document.querySelectorAll('a#takeEditPermission')].filter(shown);
+ if(!banner.length&&!links.length)return 'clear';
+ if(banner.length!==1||links.length!==1||!banner[0].contains(links[0])||
+    !/editing process on some other account or machine/i.test(banner[0].innerText)||
+    links[0].innerText.trim()!=='Take Over Permission')return 'ambiguous';
+ return 'locked';
+}"""
+
+_ACCESS_ERRORS = {
+    "Edit lock unclear; take over manually",
+    "Takeover not verified; check TRM edit access",
+    "Unsupported TRM takeover request blocked",
+    "Edit lock returned after takeover",
+    "Wrong folder during takeover",
+    "TRM edit controls unavailable after takeover",
+}
+
+
+async def edit_access(page, guard):
+    if not valid_url(page.url,guard.folder):
+        raise ValueError("Wrong folder during takeover")
+    state=await page.evaluate(ACCESS_STATE)
+    if state=="clear":
+        return False
+    if state!="locked":
+        raise ValueError("Edit lock unclear; take over manually")
+    if guard.takeover_attempted:
+        raise ValueError("Edit lock returned after takeover")
+    guard.takeover_attempted=True
+    guard.arm("takeover",None)
+    async def answer(dialog):
+        # Never accept a submission, closing, deletion or general-purpose prompt.
+        if (dialog.type=="confirm" and re.fullmatch(
+            r"(?:are you sure you want to )?take over (?:edit )?permission[?.!]*",
+            dialog.message.strip(),re.I)):
+            await dialog.accept()
+        else:
+            await dialog.dismiss()
+    page.on("dialog",answer)
+    try:
+        await page.locator("a#takeEditPermission:visible").click(timeout=4000)
+        for _ in range(40):
+            if guard.takeover_blocked or guard.response_status is not None:break
+            await asyncio.sleep(.25)
+        if guard.takeover_blocked:
+            raise ValueError("Unsupported TRM takeover request blocked")
+        if not guard.accepted or guard.response_status not in (200,204):
+            raise ValueError("Takeover not verified; check TRM edit access")
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("Takeover not verified; check TRM edit access") from None
+    finally:
+        page.remove_listener("dialog",answer)
+        guard.read_mode()
+    # Discard the stale page. The caller must read all financial fields again.
+    return True
+
 class NetworkGuard:
     def __init__(self,folder):
         self.folder=folder;self.phase="read";self.snapshot=None
+        self.takeover_attempted=False;self.takeover_blocked=False
         self.accepted=False;self.response_status=None;self.stats=Counter()
     def arm(self,phase,snapshot):
         self.phase=phase;self.snapshot=snapshot;self.accepted=False;self.response_status=None
@@ -96,6 +188,28 @@ class NetworkGuard:
         req=route.request
         if self.phase=="offline":
             await route.abort();return
+        if self.phase=="takeover" and req.method not in ("GET","HEAD"):
+            if self.accepted or not matches_takeover(req,self.folder):
+                self.takeover_blocked=True
+                await route.abort()
+                return
+            self.accepted=True
+            try:
+                response=await route.fetch(max_redirects=0,max_retries=0,timeout=8000)
+                try:
+                    if response.status not in (200,204):
+                        await route.abort()
+                        self.response_status=-1
+                    else:
+                        await route.fulfill(response=response)
+                        self.response_status=response.status
+                finally:
+                    await response.dispose()
+            except Exception:
+                self.response_status=-1
+                try:await route.abort()
+                except Exception:pass
+            return
         if self.phase in ("save","close") and not self.accepted:
             try:
                 same_page=valid_url(req.frame.url,self.folder)
@@ -374,8 +488,16 @@ async def finish(queue,job,status,message,number=None):
     if not isinstance(r,dict) or r.get("job_id")!=job["id"] or r.get("status")!=status:
         raise ValueError("Live result not confirmed")
 
-async def fresh(page,row,job):
+async def fresh(page,row,job,guard=None,after_save=False):
     raw=await inspect(page,row,job)
+    if guard is not None and await edit_access(page,guard):
+        raw=await inspect(page,row,job)
+        if not valid_url(page.url,row["folder"]) or await page.evaluate(ACCESS_STATE)!="clear":
+            raise ValueError("Takeover not verified; check TRM edit access")
+        selector=TRIGGER+":visible" if after_save else 'button#submitHandle[name="folderData"]:visible'
+        control=page.locator(selector)
+        if await control.count()!=1 or not await control.is_enabled():
+            raise ValueError("TRM edit controls unavailable after takeover")
     if not isinstance(raw,dict) or not raw.get("verified"):raise ValueError("Folder not verified")
     raw["action_surface"]=await page.evaluate(READ_ACTION_SURFACE,
         {"folder":row["folder"],"invoice":row["supplier_invoice"],"supplier":job["supplier"],"payment_for":row["payment_for"]})
@@ -474,7 +596,7 @@ async def process_live(queue,job,browser):
     try:
         if page.context.service_workers:raise ValueError("Service worker prevents safe routing")
         await page.route("**/*",guard.route)
-        raw=await fresh(page,row,job)
+        raw=await fresh(page,row,job,guard)
         group=bool(approved.get("repeat_group_id"))
         section=approved.get("service_section","others")
         is_existing=section in ("visa","transport")
@@ -506,7 +628,7 @@ async def process_live(queue,job,browser):
         if not guard.accepted or guard.response_status not in (200,201,302,303):
             raise ValueError("Save acknowledgement not confirmed")
         guard.read_mode()
-        raw=await fresh(page,row,job)
+        raw=await fresh(page,row,job,guard,after_save=True)
         check=result_for(row,raw)["details"]
         if money(check["verified_net_buying"])!=money(approved["net_existing"]):
             raise ValueError("Existing closed amount changed after save")
@@ -561,8 +683,16 @@ async def process_live(queue,job,browser):
         status = "unknown" if write_intent else "needs_review"
 
         if write_intent:
-
+            known=_ACCESS_ERRORS | {
+                "Save acknowledgement not confirmed","Existing closed amount changed after save",
+                "Saved service row not unique","Saved row values unverified","Saved service identity not verified",
+                "Closing history changed before closing","Closing button not verified","Unexpected open dialog",
+                "Modal row did not match saved entry","Modal selection not verified","Closing acknowledgement not confirmed",
+                "Locked service or net buying not verified","New closing record not uniquely verified","Folder not verified"
+            }
+            reason=str(exc) if isinstance(exc,ValueError) and str(exc) in known else "Outcome unverified"
             message = (
+                f"{reason}. "
                 "A live write may have occurred. "
                 "Inspect TRM manually; never retry."
             )
@@ -590,7 +720,7 @@ async def process_live(queue,job,browser):
             reason = (
                 str(exc)
                 if isinstance(exc, ValueError)
-                and str(exc) in (allowed_errors | _SAVE_FAILURES)
+                and str(exc) in (allowed_errors | _SAVE_FAILURES | _ACCESS_ERRORS)
                 else type(exc).__name__
             )
 
