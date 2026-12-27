@@ -133,53 +133,95 @@ FORM_BASELINE=r"""() => {
 }"""
 
 SAVE_FORM=r"""() => {
+ const fail=reason=>({blocked:reason});
  const existing=window.__spmsServiceDraftV1,st=existing||window.__spmsOthersDraftV1;
- const b=document.querySelector('button#submitHandle[name="folderData"]');
- const visible=e=>e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible';
- if(!st||!visible(b)||b.disabled||b.type!=='submit'||!b.form||b.form.method.toLowerCase()!=='post')return null;
- if(existing?(!existing.verified||!b.form.contains(existing.row)):(!st.prepared||!b.form.contains(st.newRow)))return null;
- const form=b.form, baseline=window.__spmsLiveFormBaseline;
+ if(!st)return fail('Draft state missing');
+ const buttons=document.querySelectorAll('button#submitHandle[name="folderData"]');
+ if(buttons.length!==1)return fail('Update Record button missing or duplicated');
+ const b=buttons[0],form=b.form;
+ if(!b.getClientRects().length||getComputedStyle(b).visibility!=='visible')return fail('Update Record hidden');
+ if(b.matches(':disabled')||b.type!=='submit'||!form)return fail('Update Record disabled or detached');
+ if(b.hasAttribute('formaction')||b.hasAttribute('formmethod'))return fail('Submit destination or method overridden');
+ // Named inputs can mask native form properties, including action.
+ const native=k=>Object.getOwnPropertyDescriptor(HTMLFormElement.prototype,k).get.call(form);
+ if(native('method')!=='post')return fail('Booking form is not POST');
+ const action=native('action');
+ const contains=e=>Node.prototype.contains.call(form,e);
+ if(existing?!existing.verified:!st.prepared)return fail('Draft verification missing');
+ if(!contains(existing?existing.row:st.newRow))return fail('Service row detached');
+ const baseline=window.__spmsLiveFormBaseline;
+ if(!baseline||baseline.form!==form)return fail('Booking form replaced');
  const allowed=existing?[...existing.allowed,...(existing.verifiedDerived||[])]:[];
  if(existing){
-   const current=[...form.querySelectorAll('input[name],select[name],textarea[name]')];
-   if(current.length!==baseline?.controls.length||existing.form!==form||
-     allowed.some((e,i)=>JSON.stringify([e.name,e.value,Boolean(e.checked),Boolean(e.disabled),Boolean(e.readOnly)])!==JSON.stringify(existing.verifiedSignatures?.[i])))return null;
+   const current=form.querySelectorAll('input[name],select[name],textarea[name]');
+   if(current.length!==baseline.controls.length)return fail('Booking control count changed');
+   if(existing.form!==form)return fail('Draft belongs to another form');
+   for(const [i,e] of allowed.entries()){
+     const sig=[e.name,e.value,Boolean(e.checked),Boolean(e.disabled),Boolean(e.readOnly)];
+     if(JSON.stringify(sig)!==JSON.stringify(existing.verifiedSignatures?.[i]))
+       return i<existing.allowed.length?fail('Verified service field changed'):fail('Verified summary changed');
+   }
  }
- if(!baseline||baseline.form!==form||baseline.controls.some(o=>
-    !form.contains(o.element)||o.element.name!==o.name||
-    (!allowed.includes(o.element)&&o.element.value!==o.value)||
-    o.element.checked!==o.checked||o.element.disabled!==o.disabled||o.element.readOnly!==o.readOnly))return null;
+ for(const o of baseline.controls){
+   const e=o.element;
+   if(!contains(e)||e.name!==o.name)return fail('Original control removed or renamed');
+   if(!allowed.includes(e)&&e.value!==o.value)return fail('Unapproved field value changed');
+   if(e.checked!==o.checked)return fail('Checkbox or radio selection changed');
+   if(e.disabled!==o.disabled||e.readOnly!==o.readOnly)return fail('Field editability changed');
+ }
+ const normalize=v=>v.replace(/\r\n|\r|\n/g,'\r\n');
  const clean=fd=>{const pairs=[];for(const [k,v] of fd.entries()){
-    if(typeof v==='string')pairs.push([k,v.replace(/\r?\n/g,'\r\n')]);
+    if(typeof v==='string')pairs.push([k,normalize(v)]);
     else if(!v.name&&!v.size)pairs.push([k,'']);
     else return null;
  }return pairs};
- const f=clean(new FormData(form,b)),g=clean(new FormData(form));
- if(!f||!g||f.length>20000)return null;
- // Every required control must participate in the form submission.
+ let f,g;
+ try{f=clean(new FormData(form,b));g=clean(new FormData(form));}
+ catch{return fail('Browser could not serialize booking form');}
+ if(!f||!g)return fail('Unexpected file attachment');
+ if(f.length>20000||g.length>20000)return fail('Form entry limit exceeded');
  for(const e of Object.values(st.fields||{})){
-   if(!e.name||e.form!==form||e.disabled||!f.some(([k,v])=>k===e.name&&v===e.value))return null;
+   if(!e.name||e.form!==form||e.matches(':disabled'))return fail('Required service control unavailable');
+   if(!f.some(([k,v])=>k===e.name&&v===normalize(e.value))){
+     if(e===st.fields.supplier)return fail('Supplier missing from submitted form');
+     if(e===st.fields.reference)return fail('Invoice reference missing from submitted form');
+     return fail('Required service value missing from submitted form');
+   }
  }
-
- // TRM contains a field named "action" which shadows form.action.
- // Read the actual native form submission URL.
-
- if (
-     b.hasAttribute('formaction') ||
-     b.hasAttribute('formmethod')
- ) return null;
-
- const action = Object.getOwnPropertyDescriptor(
-     HTMLFormElement.prototype,
-     'action'
- ).get.call(form);
-
- return {
-     action: action,
-     forms: [f, g]
- };
-
+ return {action,forms:[f,g]};
 }"""
+
+# Only fixed messages from this source may appear in the job history.
+_SAVE_FAILURES = frozenset(re.findall(r"fail\('([^']+)'\)", SAVE_FORM)) | {
+    "Invalid save snapshot", "Unexpected booking destination", "Save form evaluation failed"
+}
+
+
+async def verified_save_snapshot(page, folder):
+    try:
+        snapshot = await page.evaluate(SAVE_FORM)
+    except Exception:
+        raise ValueError("Save form evaluation failed") from None
+    if not isinstance(snapshot, dict):
+        raise ValueError("Invalid save snapshot")
+    if "blocked" in snapshot:
+        reason = snapshot["blocked"]
+        if isinstance(reason, str) and reason in _SAVE_FAILURES:
+            raise ValueError(reason)
+        raise ValueError("Invalid save snapshot")
+    action = snapshot.get("action")
+    if not isinstance(action, str) or not valid_url(action, folder, True):
+        raise ValueError("Unexpected booking destination")
+    forms = snapshot.get("forms")
+    if not isinstance(forms, list) or len(forms) != 2 or not all(
+        isinstance(form, list) and 0 < len(form) <= 20000 and all(
+            isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) for x in pair)
+            for pair in form
+        ) for form in forms
+    ):
+        raise ValueError("Invalid save snapshot")
+    return snapshot
+
 
 FIND_SERVICE=r"""req => {
  const clean=v=>String(v??'').replace(/\s+/g,' ').trim(),norm=v=>clean(v).toUpperCase();
@@ -347,10 +389,7 @@ async def populate_draft(page,row,job,plan):
         prepared=await prepare_existing_service(page,row,job,plan,section,approved=approved)
         if prepared.get("status")!="draft_values_verified" or prepared.get("candidate_key")!=approved["service_key"]:
             raise ValueError("Approved existing service draft did not verify")
-        snapshot=await page.evaluate(SAVE_FORM)
-        if not isinstance(snapshot,dict) or not valid_url(snapshot.get("action",""),row["folder"],True):
-            raise ValueError("Existing-service save form not verified")
-        return snapshot
+        return await verified_save_snapshot(page, row["folder"])
     req={"folder":row["folder"],"invoice":row["supplier_invoice"],"supplier":job["supplier"],"plan":plan}
     trigger=page.locator("button:visible").filter(has_text=re.compile(r"^\s*Add More Others\s*$",re.I))
     if await trigger.count()!=1 or not await trigger.is_enabled():raise ValueError("Add Others not verified")
@@ -365,10 +404,7 @@ async def populate_draft(page,row,job,plan):
         ("fill_payable","payable_checked"),("fill_commission","commission_checked"),("fill_selling","selling_checked"),
         ("verify","draft_values_verified")]:
         await command(name,expected);await asyncio.sleep(.3)
-    snapshot=await page.evaluate(SAVE_FORM)
-    if not isinstance(snapshot,dict) or not valid_url(snapshot.get("action",""),row["folder"],True):
-        raise ValueError("Save form not verified")
-    return snapshot
+    return await verified_save_snapshot(page, row["folder"])
 
 def persisted_service_matches(service,plan):
     if not amounts_match(service,plan):return False
@@ -554,7 +590,7 @@ async def process_live(queue,job,browser):
             reason = (
                 str(exc)
                 if isinstance(exc, ValueError)
-                and str(exc) in allowed_errors
+                and str(exc) in (allowed_errors | _SAVE_FAILURES)
                 else type(exc).__name__
             )
 
