@@ -1,5 +1,6 @@
 """TRM diagnostics with offline unsaved Others draft and Visa modal probes; no save/closing/credit-note action."""
 import asyncio
+import hashlib
 import json
 import re
 import tempfile
@@ -616,6 +617,9 @@ def result_for(row, raw, repeated=False):
         others_probe = surface.get("others_draft_probe")
         if isinstance(others_probe, dict) and len(json.dumps(others_probe).encode()) <= 10000:
             details["others_draft_preflight"] = others_probe
+        service_probe = surface.get("service_draft_probe")
+        if isinstance(service_probe,dict) and len(json.dumps(service_probe).encode())<=10000:
+            details["service_draft_preflight"]=service_probe
     result["details"] = details
     if not base:
         result["message"] = "Folder inspected, but TRM base currency needs verification."
@@ -661,6 +665,11 @@ def result_for(row, raw, repeated=False):
                               if other.get("shared_folder_probe") else " New Others draft verified offline; not saved.")
     elif other.get("status") not in (None, "not_applicable"):
         result["message"] += " Others draft needs review; not saved."
+    sp=details.get("service_draft_preflight",{})
+    if sp.get("status")=="draft_values_verified":
+        result["message"] += " Existing "+str(sp.get("section"))+" row verified offline; not saved."
+    elif sp.get("status") not in (None,"not_applicable"):
+        result["message"] += " Existing-service draft needs review; not saved."
     return result
 
 
@@ -1083,9 +1092,142 @@ OTHERS_DRAFT_DOM = r"""(request) => {
 }
 """
 
+SERVICE_DRAFT_VERSION = "service-draft-preflight-v1"
+SERVICE_DRAFT_DOM = r"""(req) => {
+ const clean=v=>String(v??'').replace(/\s+/g,' ').trim(),norm=v=>clean(v).toUpperCase();
+ const vis=e=>Boolean(e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden]'));
+ const lock=r=>Boolean(r.querySelector('.lockedEntry,.ti-lock-check,[title="Item is Closed and Locked"]'));
+ const selector='input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]),select,textarea';
+ const configs={
+  visa:{prefix:'v',keys:['PAX','COUNTRY','VISA TYPE','TOTAL'],required:['PAX','COUNTRY'],ref:'PAX',refName:'pax'},
+  transport:{prefix:'tr',keys:['VEHICLE TYPE','STATUS','TOTAL'],required:['FROM','TO','DATE','VEHICLE TYPE'],ref:'STATUS',refName:'status'}
+ };
+ const cfg=configs[req.section];
+ const out=(status,data={})=>({status,...data});
+ const amount=e=>{
+  let v=clean(e?.value).replace(/^(?:GBP|CAD|USD|£|\$)\s*/,'');
+  if(/^\([^()]+\)$/.test(v))v='-'+v.slice(1,-1);
+  if(!/^-?(?:\d{1,12}|\d{1,3}(?:,\d{3}){1,3})(?:\.\d{1,2})?$/.test(v))return null;
+  return Number(v.replace(/,/g,'')).toFixed(2);
+ };
+ if(!cfg||location.pathname.replace(/\/$/,'')!=='/'+req.folder+'/manage-booking')return out('folder_or_section_unverified');
+ const headers=t=>[...t.querySelectorAll('thead tr:last-child th')].map(c=>norm(c.innerText).replace(/\*/g,'').trim().replace(/^SUPLIER$/,'SUPPLIER'));
+ const tables=[...document.querySelectorAll('table')].filter(t=>vis(t)&&cfg.keys.every(k=>headers(t).includes(k)));
+ if(tables.length!==1)return out('service_table_not_unique');
+ const t=tables[0],h=headers(t);
+ const rows=[...t.tBodies].flatMap(b=>[...b.rows]);
+ const cell=(r,names)=>r.cells[h.findIndex(x=>names.includes(x))];
+ const ctl=c=>{const a=[...(c?.querySelectorAll(selector)||[])].filter(vis);return a.length===1?a[0]:null};
+ const val=c=>{const e=ctl(c);return clean(e?(e.tagName==='SELECT'?e.selectedOptions[0]?.textContent:e.value):c?.innerText)};
+ const populated=c=>{const v=val(c);return !!v&&!/^(-+|0(?:\.0+)?|SELECT(?:\s.*)?|CHOOSE(?:\s.*)?)$/i.test(v)};
+ const eligible=rows.filter(r=>vis(r)&&r.cells.length===h.length&&!lock(r)&&
+  r.querySelector('button.removeRowRecord,button.removeRow,button.bg-danger')&&cfg.required.every(k=>populated(cell(r,[k]))));
+ const state=window.__spmsServiceDraftV1;
+ const writable=e=>Boolean(e&&vis(e)&&!e.readOnly&&!e.disabled);
+ const pairs=(form)=>[...form.querySelectorAll('input[name],select[name],textarea[name]')];
+ const signature=e=>[e.name,e.value,Boolean(e.checked),Boolean(e.disabled),Boolean(e.readOnly)];
+ const amountFields=['payable','vat','total','commission','selling'];
+ const getAmounts=f=>Object.fromEntries(amountFields.map(k=>[k,amount(f[k])]));
+ const supplierLabel=e=>clean(e.selectedOptions[0]?.textContent);
+ if(req.command==='capture'){
+  const offset=req.offset??0;
+  if(!Number.isInteger(offset)||offset<0||offset>9)return out('service_offset_unverified');
+  const row=eligible[offset];
+  if(!row)return out('populated_service_not_available',{candidate_count:eligible.length});
+  const cols={reference:[cfg.ref],supplier:['SUPPLIER'],payable:['PAYABLE'],vat:['VAT'],total:['TOTAL'],commission:['COMM.'],selling:['SELL','SELLING']};
+  const names={reference:cfg.refName,supplier:'supplier',payable:'payable',vat:'vat',total:'amount',commission:'commission',selling:'selling'};
+  const f=Object.fromEntries(Object.entries(cols).map(([k,v])=>[k,ctl(cell(row,v))]));
+  const m=f.payable?.name.match(new RegExp('^'+cfg.prefix+'\\[([0-9]{1,20})\\]\\[payable\\]$'));
+  if(!m||Object.entries(f).some(([k,e])=>!e||e.name!==cfg.prefix+'['+m[1]+']['+names[k]+']')||
+     f.supplier.tagName!=='SELECT'||Object.keys(f).filter(k=>k!=='supplier').some(k=>f[k].tagName!=='INPUT'))
+    return out('service_identity_unverified');
+  const key=m[1];
+  if(req.key&&req.key!==key)return out('approved_service_no_longer_first',{candidate_key:key});
+  if(!['reference','supplier','payable','vat'].every(k=>writable(f[k]))||
+      !(writable(f.commission)||writable(f.selling))||f.total.disabled)return out('required_fields_not_editable');
+  const b=document.querySelector('button#submitHandle[name="folderData"]'),form=b?.form;
+  if(!form||!form.contains(row)||Object.values(f).some(e=>e.form!==form))return out('service_form_not_verified');
+  const oldRef=clean(f.reference.value),invoice=clean(req.invoice);
+  if(!invoice||invoice!==req.invoice||/[\r\n\x00-\x1f]/.test(req.invoice)||invoice.includes(' / '))
+    return out('invoice_reference_not_supported');
+  // Preserve the full passenger text. Do not replace any existing linked
+  // reference; an ambiguous previously annotated passenger needs review.
+  if(req.section==='visa'&&(!oldRef||oldRef.includes(' / ')))return out('visa_reference_already_annotated');
+  const reference=req.section==='visa'?oldRef+' / '+invoice:invoice;
+  if(f.reference.maxLength>=0&&reference.length>f.reference.maxLength)return out('invoice_reference_too_long');
+  const matches=[...f.supplier.options].filter(o=>!o.disabled&&clean(o.value)&&norm(o.textContent)===norm(req.supplier));
+  if(matches.length!==1)return out('exact_supplier_not_available',{exact_supplier_matches:matches.length});
+  const before=getAmounts(f);
+  if(Object.values(before).some(v=>v===null))return out('existing_amounts_unverified');
+  const controls=pairs(form);
+  if(controls.length>20000||Object.values(f).some(e=>!controls.includes(e)))return out('service_form_too_large');
+  const allowed=Object.values(f);
+  const baseline=controls.map(e=>({e,sig:signature(e)}));
+  // Candidate signature is hashed immediately in Python and never stored or
+  // logged raw; it binds all row controls, including untouched metadata.
+  const candidateSignature=JSON.stringify([...row.querySelectorAll('input,select,textarea')].map(signature));
+  window.__spmsServiceDraftV1={row,form,fields:f,allowed,baseline,key,reference,
+     supplierValue:matches[0].value,initialReference:oldRef,section:req.section,verified:false};
+  return out('captured',{candidate_key:key,section:req.section,candidate_signature:candidateSignature,
+      expected_reference_normalized:norm(reference),before_values:{supplier:supplierLabel(f.supplier),...before,
+      transport_status:req.section==='transport'?oldRef.slice(0,200):null},candidate_ordinal:rows.indexOf(row)+1});
+ }
+ if(!state||state.section!==req.section||!eligible.includes(state.row)||state.row!==eligible[req.offset??0])
+   return out('service_candidate_changed');
+ const f=state.fields;
+ const unchanged=()=>{
+  const current=pairs(state.form);
+  if(current.length!==state.baseline.length)return false;
+  return state.baseline.every(o=>{
+    if(!current.includes(o.e))return false;
+    const now=signature(o.e);
+    if(state.allowed.includes(o.e))return now[0]===o.sig[0]&&now[2]===o.sig[2]&&now[3]===o.sig[3]&&now[4]===o.sig[4];
+    return JSON.stringify(now)===JSON.stringify(o.sig);
+  });
+ };
+ if(!unchanged())return out('unrelated_fields_changed');
+ const p=req.plan||{};
+ if(!/^[0-9]{1,12}\.\d{2}$/.test(p.buying||'')||!/^[0-9]{1,12}\.\d{2}$/.test(p.selling||'')||
+   !/^-?[0-9]{1,12}\.\d{2}$/.test(p.commission||'')||
+   Number(p.buying)<=0||Number(p.selling)>Number(p.buying)||
+   Math.round(Number(p.selling)*100)-Math.round(Number(p.buying)*100)!==Math.round(Number(p.commission)*100))
+    return out('invalid_preview_plan');
+ const set=(e,v)=>{if(!writable(e))return false;e.value=String(v);
+    for(const type of ['input','change','keyup','blur'])e.dispatchEvent(new Event(type,{bubbles:true}));
+    return true;};
+ if(req.command==='fill_base'){
+    if(!set(f.supplier,state.supplierValue)||!set(f.reference,state.reference)||
+      !set(f.payable,p.buying)||!set(f.vat,'0.00'))return out('base_fill_failed');
+    return out('base_filled');
+ }
+ if(req.command==='fill_commission'){
+    if(writable(f.commission))set(f.commission,p.commission);
+    return out('commission_checked');
+ }
+ if(req.command==='fill_selling'){
+    if(amount(f.selling)!==p.selling&&writable(f.selling))set(f.selling,p.selling);
+    if(norm(f.reference.value)!==norm(state.reference)&&!set(f.reference,state.reference))return out('reference_restore_failed');
+    return out('selling_checked');
+ }
+ if(req.command==='verify'){
+    const actual=getAmounts(f);
+    const supplierVerified=f.supplier.selectedOptions.length===1&&f.supplier.value===state.supplierValue&&norm(supplierLabel(f.supplier))===norm(req.supplier);
+    const referenceVerified=norm(f.reference.value)===norm(state.reference);
+    const ok=unchanged()&&supplierVerified&&referenceVerified&&actual.payable===p.buying&&
+      actual.vat==='0.00'&&actual.total===p.buying&&actual.commission===p.commission&&actual.selling===p.selling;
+    state.verified=ok;
+    state.verifiedSignatures=ok?state.allowed.map(e=>signature(e)):null;
+    return out(ok?'draft_values_verified':'draft_values_mismatch',{candidate_key:state.key,section:req.section,
+        actual,reference_verified:referenceVerified,supplier_verified:supplierVerified,
+        unrelated_fields_unchanged:unchanged()});
+ }
+ return out('unsupported_command');
+}
+"""
+
 OTHERS_PROBE_VERSION = "others-draft-preflight-v3"
 
-def others_preview_plan(row, raw, repeated_folder=False, group_net=None):
+def others_preview_plan(row, raw, repeated_folder=False, group_net=None, existing_service=False):
     """Only derive a provisional positive delta from a reconciled folder."""
     if not isinstance(raw, dict) or not raw.get("verified"):
         return None
@@ -1100,11 +1242,15 @@ def others_preview_plan(row, raw, repeated_folder=False, group_net=None):
         return None
     targets=[t for t in tables if t.get("section")==target]
     others=[t for t in tables if t.get("section")=="others"]
-    if len(targets)>1 or len(others)!=1:
-        return None
-    if targets and (targets[0].get("candidate") is not None or
-                    targets[0].get("unlocked_populated_rows")!=0):
-        return None
+    if existing_service:
+        if target not in ("visa","transport") or len(targets)!=1 or not targets[0].get("candidate"):
+            return None
+    else:
+        if len(targets)>1 or len(others)!=1:
+            return None
+        if targets and (targets[0].get("candidate") is not None or
+                        targets[0].get("unlocked_populated_rows")!=0):
+            return None
     sections=raw.get("sections",{})
     if not sections or any(s.get("ambiguous") or s.get("matched_unlocked")!=0
                            for s in sections.values()):
@@ -1235,7 +1381,91 @@ async def probe_others_draft(page, row, job, raw, repeated_folder=False):
 
 
 
-async def inspect(page, row, job, include_action_surface=False, repeated_folder=False):
+def service_hash(value):
+    if not isinstance(value,str) or not value or len(value)>100000:
+        raise ValueError("Service signature not verified")
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+async def prepare_existing_service(page,row,job,plan,section,offset=0,approved=None):
+    """Offline UI-only preparation shared by scan and live execution.
+
+    Return a verified draft and hashed original candidate. Never store a
+    passenger name or raw row signature in Supabase or logs.
+    """
+    req={"folder":row["folder"],"invoice":row["supplier_invoice"],"supplier":job["supplier"],
+         "section":section,"offset":offset,"plan":plan}
+    if approved:
+        req["key"]=approved["service_key"]
+    async def cmd(name):
+        response=await asyncio.wait_for(page.evaluate(SERVICE_DRAFT_DOM,dict(req,command=name)),timeout=5)
+        if not isinstance(response,dict):
+            raise ValueError("Service diagnostic invalid")
+        return response
+    opened=await cmd("capture")
+    if opened.get("status")!="captured":
+        return opened
+    # Raw signatures (including passenger information) stay in local memory.
+    got_hash=service_hash(opened.pop("candidate_signature",None))
+    ref_hash=service_hash(opened.pop("expected_reference_normalized",None))
+    meta=dict(opened,candidate_hash=got_hash,expected_reference_hash=ref_hash)
+    if approved and (got_hash!=approved["service_candidate_hash"]
+                     or ref_hash!=approved["expected_reference_hash"]):
+        return dict(meta,status="approved_service_changed")
+    for name,expected in (("fill_base","base_filled"),("fill_commission","commission_checked"),
+                          ("fill_selling","selling_checked")):
+        step=await cmd(name)
+        if step.get("status")!=expected:return dict(meta,**step)
+        await asyncio.sleep(.35)
+    return dict(meta,**await cmd("verify"))
+
+
+async def probe_existing_service(page,row,job,raw,repeated_folder=False,offset=0):
+    report={"version":SERVICE_DRAFT_VERSION,"status":"not_applicable","can_post":False,
+            "save_attempted":False,"shared_folder_probe":bool(repeated_folder)}
+    # Current live group authorizer supports existing Visa/Transport rows.
+    if not repeated_folder:return report
+    plan=others_preview_plan(row,raw,repeated_folder=True,existing_service=True)
+    if plan is None:return report
+    section=raw["action_surface"]["target_section"]
+    u=urlparse(page.url)
+    if (u.scheme!="https" or u.hostname not in HOSTS or u.port is not None or u.username or u.password
+            or u.path.rstrip("/")!=f"/{row['folder']}/manage-booking"):
+        return dict(report,status="folder_not_verified")
+    if page.context.service_workers:return dict(report,status="service_worker_present")
+    if await page.locator(DATE).count() or await page.locator(SUBMIT).count():
+        return dict(report,status="dialog_already_open")
+    report["planned_amounts"]=plan
+    report["section"]=section
+    ctx=page.context
+    discarded=False
+    await ctx.set_offline(True)
+    try:
+        async def block(route):await route.abort()
+        await page.route("**/*",block)
+        try:
+            return dict(report,**await prepare_existing_service(page,row,job,plan,section,offset=offset))
+        except Exception:
+            return dict(report,status="service_draft_probe_failed")
+        finally:
+            try:await page.goto("about:blank",timeout=3000)
+            except Exception:await page.close(run_before_unload=False)
+            if not page.is_closed() and page.url!="about:blank":await page.close(run_before_unload=False)
+            discarded=page.is_closed() or page.url=="about:blank"
+            if discarded and not page.is_closed():await page.unroute("**/*",block)
+    finally:
+        if discarded:await ctx.set_offline(False)
+        else:await ctx.close()
+
+
+def selected_service_section(payment_for):
+    p=norm(payment_for)
+    if p in ("VISA","VISAS"):return "visa"
+    if p in ("TRANSPORT","TRANSFER","TRANSFERS"):return "transport"
+    return None
+
+
+async def inspect(page, row, job, include_action_surface=False, repeated_folder=False, service_offset=0):
     folder = row["folder"]
     if not isinstance(folder, str) or not re.fullmatch(r"[0-9]{1,30}", folder):
         return None
@@ -1286,8 +1516,15 @@ async def inspect(page, row, job, include_action_surface=False, repeated_folder=
                     raw["action_surface"]["others_draft_probe"] = {
                         "version": OTHERS_PROBE_VERSION,
                         "status": "draft_probe_failed", "can_post": False}
-                # An actual Others attempt destroys the unsaved document. The
-                # prior Visa-only probe runs only if no Others attempt did so.
+                # Attempt existing-service draft only if the Others probe did
+                # not prepare or destroy a document.
+                if not page.is_closed() and page.url != "about:blank":
+                    try:
+                        surface["service_draft_probe"] = await probe_existing_service(page,row,job,raw,repeated_folder,service_offset)
+                    except Exception:
+                        surface["service_draft_probe"] = {
+                            "version":SERVICE_DRAFT_VERSION,"status":"service_draft_probe_failed","can_post":False}
+                # Probes destroy all unsaved state before reconnecting.
                 if not page.is_closed() and page.url != "about:blank":
                     try:
                         surface = raw["action_surface"]
@@ -1307,7 +1544,7 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
     from closing_live import run_live_if_pending
     if await run_live_if_pending(queue, env, invoice_posting_enabled):
         return
-    print(f"TRM closing scanner version: {SCANNER_VERSION}; {DIALOG_PROBE_VERSION}; {OTHERS_PROBE_VERSION}", flush=True)
+    print(f"TRM closing scanner version: {SCANNER_VERSION}; {DIALOG_PROBE_VERSION}; {OTHERS_PROBE_VERSION}; {SERVICE_DRAFT_VERSION}", flush=True)
     job = await queue.call("spms_trm_closing_worker_claim")
     if job is None:
         print("No eligible closing scan.", flush=True)
@@ -1342,7 +1579,12 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                 folder_counts = Counter(r["folder"] for r in rows)
                 deadline = asyncio.get_running_loop().time() + 12*60
                 results = []
+                service_offsets=Counter()
                 for index, row in enumerate(rows):
+                    kind=selected_service_section(row.get("payment_for"))
+                    scope=(row["folder"],kind)
+                    service_offset=service_offsets[scope]
+                    if kind:service_offsets[scope]+=1
                     if asyncio.get_running_loop().time() < deadline:
                         current_folder = row["folder"]
                         lookup_stats.clear()
@@ -1353,7 +1595,7 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                         # keeping action metadata bounded on large batches.
                         raw = await inspect(page, row, job,
                             include_action_surface=(index < 5 or 1 < folder_counts[row["folder"]] <= 10) and job["mode"] == "supplier_payment",
-                            repeated_folder=folder_counts[row["folder"]] > 1)
+                            repeated_folder=folder_counts[row["folder"]] > 1,service_offset=service_offset)
                         if isinstance(raw, dict) and raw.get("verified"):
                             raw["agent_lookup_diagnostic"] = dict(lookup_stats)
                         result = result_for(row, raw, counts[(row["folder"], norm(row["supplier_invoice"]))] > 1)
