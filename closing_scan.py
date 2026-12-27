@@ -1129,12 +1129,38 @@ SERVICE_DRAFT_DOM = r"""(req) => {
  const amountFields=['payable','vat','total','commission','selling'];
  // Only these exact, read-only folder summary controls may recalculate.
  // Their values must track the observed delta of the selected service.
+ 
+ 
  const summarySpecs={
-    BUYING:{name:'f[buy]',metric:'total'},
-    SELLING:{name:'f[sell]',metric:'selling'},
-    RECIEVEABLE:{name:'receivable',metric:'selling'},
-    balanceAmt:{name:'balance',metric:'selling'}
- };
+
+    BUYING:{
+        name:'f[buy]',
+        metric:'total'
+    },
+
+    SELLING:{
+        name:'f[sell]',
+        metric:'selling'
+    },
+
+    COMMISSION:{
+        name:'f[comm]',
+        metric:'commission'
+    },
+
+    RECIEVEABLE:{
+        name:'receivable',
+        metric:'selling'
+    },
+
+    balanceAmt:{
+        name:'balance',
+        metric:'selling'
+    }
+
+};
+
+ 
  const cents=v=>v===null?null:Math.round(Number(v)*100);
  const getAmounts=f=>Object.fromEntries(amountFields.map(k=>[k,amount(f[k])]));
  const supplierLabel=e=>clean(e.selectedOptions[0]?.textContent);
