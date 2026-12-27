@@ -586,7 +586,7 @@ def result_for(row, raw, repeated=False):
     details["credit_history"] = history
     details["historical_credit_notes_verified"] = history_verified
     sections = list(details["service_sections"].values())
-    if history_verified and base and not repeated and sections and all(
+    if history_verified and base and sections and all(
             not x["ambiguous_structure"] and x["observed_matched_locked_buying"] is not None
             for x in sections):
         try:
@@ -604,6 +604,11 @@ def result_for(row, raw, repeated=False):
             details["verified_net_buying"] = None
     else:
         details["verified_net_buying"] = None
+    # Keep the aggregate reference evidence separate from an allocation to
+    # any one repeated payment row. Existing single-row planner stays blocked.
+    details["reference_net_buying"] = details["verified_net_buying"]
+    if repeated:
+        details["verified_net_buying"] = None
     surface = raw.get("action_surface")
     if isinstance(surface, dict):
         if len(json.dumps(surface).encode()) <= 20000:
@@ -617,7 +622,8 @@ def result_for(row, raw, repeated=False):
     elif details["target_in_base"] is None:
         result["message"] = "Folder inspected; compatible batch exchange rate required."
     elif repeated:
-        result["message"] = "Repeated reference preserved; reconcile existing closings per row."
+        result["message"] = ("Repeated reference preserved; aggregate historical net is shared, not allocated to individual rows. "
+                             "Sequential group verification required.")
     elif not history_verified:
         result["message"] = "Read-only snapshot; historical credit note reconciliation requires review."
     elif details["verified_net_buying"] is None:
@@ -651,7 +657,8 @@ def result_for(row, raw, repeated=False):
         pass
     other = details.get("others_draft_preflight", {})
     if other.get("status") == "draft_values_verified":
-        result["message"] += " New Others draft verified offline; not saved."
+        result["message"] += (" Independent Others draft verified offline; group balance must be checked before posting."
+                              if other.get("shared_folder_probe") else " New Others draft verified offline; not saved.")
     elif other.get("status") not in (None, "not_applicable"):
         result["message"] += " Others draft needs review; not saved."
     return result
@@ -1076,11 +1083,11 @@ OTHERS_DRAFT_DOM = r"""(request) => {
 }
 """
 
-OTHERS_PROBE_VERSION = "others-draft-preflight-v2"
+OTHERS_PROBE_VERSION = "others-draft-preflight-v3"
 
-def others_preview_plan(row, raw, repeated_folder=False):
+def others_preview_plan(row, raw, repeated_folder=False, group_net=None):
     """Only derive a provisional positive delta from a reconciled folder."""
-    if repeated_folder or not isinstance(raw, dict) or not raw.get("verified"):
+    if not isinstance(raw, dict) or not raw.get("verified"):
         return None
     surface=raw.get("action_surface")
     if not isinstance(surface,dict):
@@ -1111,7 +1118,23 @@ def others_preview_plan(row, raw, repeated_folder=False):
         target_amount=money(d["target_in_base"])
         balance=money(d["available_balance_observed"])
         net=money(d["verified_net_buying"])
-        delta=target_amount-net
+        # A repeated-folder row is an independent payment instruction,
+        # not a cumulative invoice target. At scan time require NO matching
+        # history; at execution use only verified preceding group postings.
+        if repeated_folder or group_net is not None:
+            match_count=sum(len(x.get("matched_locked", [])) for x in sections.values())
+            history=d["credit_history"]
+            if (money(history["observed_matched_credit_buying"])!=0
+                    or history["matched_reference_records"]!=0):
+                return None
+            if group_net is None:
+                if net!=0 or match_count!=0:
+                    return None
+            elif net!=money(group_net):
+                return None
+            delta=target_amount
+        else:
+            delta=target_amount-net
         if base is None or amount<=0 or target_amount<=0 or delta<=0:
             return None
         selling=min(delta,max(balance,Decimal("0.00")))
@@ -1139,6 +1162,7 @@ async def probe_others_draft(page, row, job, raw, repeated_folder=False):
             or u.username or u.password or u.path.rstrip("/")!=f"/{folder}/manage-booking"):
         return dict(report,status="folder_not_verified")
     report["planned_amounts"]=plan
+    report["shared_folder_probe"]=bool(repeated_folder)
     if page.context.service_workers:
         return dict(report,status="service_worker_present")
     if await page.locator(DATE).count() or await page.locator(SUBMIT).count():
@@ -1328,7 +1352,7 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                         # Only sample the first five supplier payment rows,
                         # keeping action metadata bounded on large batches.
                         raw = await inspect(page, row, job,
-                            include_action_surface=index < 5 and job["mode"] == "supplier_payment",
+                            include_action_surface=(index < 5 or 1 < folder_counts[row["folder"]] <= 10) and job["mode"] == "supplier_payment",
                             repeated_folder=folder_counts[row["folder"]] > 1)
                         if isinstance(raw, dict) and raw.get("verified"):
                             raw["agent_lookup_diagnostic"] = dict(lookup_stats)
