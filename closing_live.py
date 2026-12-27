@@ -14,13 +14,13 @@ from email.parser import BytesParser
 from urllib.parse import parse_qsl, urlparse, urljoin
 
 from trm_browser import BrowserManager
-from closing_scan import (
+from closing_scan import (approved_supplier_id,
     ORIGIN, HOSTS, DATE, SUBMIT, TRIGGER, READ_ACTION_SURFACE, OTHERS_DRAFT_DOM,
     inspect, money, norm, others_preview_plan, result_for, handle_read_only_route,
     prepare_existing_service, service_hash
 )
 
-VERSION="closing-live-group-v3-services"
+VERSION="closing-live-group-v4-summary"
 
 def valid_url(url,folder,allow_ajax=False):
     try:
@@ -139,7 +139,7 @@ SAVE_FORM=r"""() => {
  if(!st||!visible(b)||b.disabled||b.type!=='submit'||!b.form||b.form.method.toLowerCase()!=='post')return null;
  if(existing?(!existing.verified||!b.form.contains(existing.row)):(!st.prepared||!b.form.contains(st.newRow)))return null;
  const form=b.form, baseline=window.__spmsLiveFormBaseline;
- const allowed=existing?existing.allowed:[];
+ const allowed=existing?[...existing.allowed,...(existing.verifiedDerived||[])]:[];
  if(existing){
    const current=[...form.querySelectorAll('input[name],select[name],textarea[name]')];
    if(current.length!==baseline?.controls.length||existing.form!==form||
@@ -188,6 +188,12 @@ FIND_SERVICE=r"""req => {
      if(locked!==req.locked)continue;
      const get=(...k)=>text(row.cells[h.findIndex(x=>k.includes(x))]);
      const reference=norm(get(visa?'PAX':'STATUS'));
+     if(req.approved_supplier_id){
+       const supplierCell=row.cells[h.indexOf('SUPPLIER')];
+       const controls=[...(supplierCell?.querySelectorAll('select')||[])].filter(e=>e.tagName==='SELECT');
+       if(controls.length>1||(!req.locked&&controls.length!==1)||
+          (controls.length===1&&controls[0].value!==req.approved_supplier_id))continue;
+     }
      if(norm(get('SUPPLIER'))!==norm(req.supplier)||
         (visa?!reference.endsWith(' / '+norm(req.invoice)):reference!==norm(req.invoice)))continue;
      matched.push({key:req.key,buying:get('TOTAL'),selling:get('SELL','SELLING'),commission:get('COMM.'),
@@ -389,9 +395,11 @@ async def verify_group_predecessors(page, job, raw, before):
         rec=receipts.get(item["record_number"])
         if not amounts_match(rec,p) or not closing_date_matches(rec["date"],p["closing_date"]):
             raise ValueError("Previous closing receipt no longer verified")
-        service=await page.evaluate(FIND_SERVICE,{"invoice":item["supplier_invoice"],
-            "supplier":job["supplier"],"key":item["service_key"],"locked":True,
-            "section":p.get("service_section","others")})
+        req={"invoice":item["supplier_invoice"],"supplier":job["supplier"],
+             "key":item["service_key"],"locked":True,"section":p.get("service_section","others")}
+        choice=approved_supplier_id({"folder":job["row"]["folder"],"supplier_invoice":item["supplier_invoice"]},job,req["section"])
+        if choice:req["approved_supplier_id"]=choice
+        service=await page.evaluate(FIND_SERVICE,req)
         if not persisted_service_matches(service,p):
             raise ValueError("Previous locked service no longer verified")
         if norm(item["supplier_invoice"])==norm(job["row"]["supplier_invoice"]):
@@ -451,7 +459,10 @@ async def process_live(queue,job,browser):
         if raw.get("sections",{}).get(section,{}).get("matched_unlocked")!=1:
             raise ValueError("Saved service row not unique")
         req={"invoice":row["supplier_invoice"],"supplier":job["supplier"],"locked":False,"section":section}
-        if is_existing:req["key"]=approved["service_key"]
+        if is_existing:
+            req["key"]=approved["service_key"]
+            choice=approved_supplier_id(row,job,section)
+            if choice:req["approved_supplier_id"]=choice
         service=await page.evaluate(FIND_SERVICE,req)
         if not persisted_service_matches(service,approved):raise ValueError("Saved row values unverified")
         key=service["key"]
