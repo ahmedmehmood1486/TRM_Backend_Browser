@@ -1697,10 +1697,9 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                         if page.is_closed():
                             page = await browser.context.new_page()
                             await page.route("**/*", read_only)
-                        # Only sample the first five supplier payment rows,
-                        # keeping action metadata bounded on large batches.
+                        # Verify each eligible supplier payment row within the scan time budget.
                         raw = await inspect(page, row, job,
-                            include_action_surface=(index < 5 or 1 < folder_counts[row["folder"]] <= 10) and job["mode"] == "supplier_payment",
+                            include_action_surface=folder_counts[row["folder"]] <= 10 and job["mode"] == "supplier_payment",
                             repeated_folder=folder_counts[row["folder"]] > 1,service_offset=service_offset)
                         if isinstance(raw, dict) and raw.get("verified"):
                             raw["agent_lookup_diagnostic"] = dict(lookup_stats)
@@ -1709,6 +1708,7 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                         result = {"row_id": row["id"], "status": "needs_review",
                                   "message": "Scan time budget reached; split into smaller batches."}
                     results.append(result)
+                    await queue.heartbeat("processing", invoice_posting_enabled)
                 # Bound the result size; never silently omit row IDs.
                 if len(json.dumps(results, ensure_ascii=False).encode()) > 700000:
                     for r in results:
