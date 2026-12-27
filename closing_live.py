@@ -21,7 +21,7 @@ from closing_scan import (approved_supplier_id,
     prepare_existing_service, service_hash
 )
 
-VERSION="closing-live-group-v7-saved-services"
+VERSION="closing-live-group-v8-verified-form"
 
 def valid_url(url,folder,allow_ajax=False):
     try:
@@ -84,6 +84,16 @@ def matches_close(request,folder,selection):
     # Only the one selected closing item plus simple metadata. If the live
     # site uses another encoding, fail closed for operator review.
     allowed={name,"closing_date","h","folder","folder_id","folderId","folderClosing","csrf_token","_token"}
+    # Some TRM forms serialize a separate action marker. Bind it to the
+    # inspected form and require the exact approved destination and totals.
+    if 'folderClosingBtn' in fields:
+        marker=selection.get('closing_action_marker')
+        if (not isinstance(marker,str) or len(marker)>64 or
+            request.url!=selection.get('closing_form_url') or
+            fields['folderClosingBtn'] not in ([marker],['add-Closing']) or
+            not all('closing['+k+']' in fields for k in ('buying','selling','commission'))):
+            return False
+        allowed.add('folderClosingBtn')
     # TRM can serialize the three readonly modal totals with the checkbox.
     totals={f"closing[{k}]":k for k in ("buying","selling","commission")}
     if set(fields).intersection(totals):
@@ -470,7 +480,12 @@ SELECT_DIALOG=r"""req => {
  }
  if(date.value!==iso)return null;
  if(all.filter(e=>e.checked).length!==1||!item.e.checked)return null;
- return {checkbox_name:item.e.name,checkbox_value:item.e.value,date_value:date.value,
+ const form=s[0].form;
+ if(!form||item.e.form!==form||date.form!==form||form.method!=='post')return null;
+ const markers=[...form.elements].filter(e=>e.name==='folderClosingBtn');
+ if(markers.length>1||markers.some(e=>e.type!=='hidden'||e.disabled||e.value.length>64))return null;
+ return {closing_action_marker:markers[0]?.value??null,closing_form_url:form.action,
+   checkbox_name:item.e.name,checkbox_value:item.e.value,date_value:date.value,
    other_checkbox_names:[...new Set(all.filter(e=>e!==item.e).map(e=>e.name).filter(Boolean))],
    buying:item.buying,selling:item.selling,commission:item.commission};
 }"""
@@ -747,7 +762,8 @@ async def process_live(queue,job,browser):
         for _ in range(30):
             if guard.accepted and guard.response_status is not None:break
             await asyncio.sleep(.5)
-        if not guard.accepted or guard.response_status not in (200,201,302,303):
+        if not guard.accepted:raise ValueError('No matching closing POST accepted by worker')
+        if guard.response_status not in (200,201,302,303):
             raise ValueError("Closing acknowledgement not confirmed")
         guard.read_mode()
         raw=await fresh(page,row,job)
@@ -765,7 +781,7 @@ async def process_live(queue,job,browser):
         status = "unknown" if write_intent else "needs_review"
 
         if write_intent:
-            known=_ACCESS_ERRORS | {
+            known=_ACCESS_ERRORS | {'No matching closing POST accepted by worker',
                 "Save acknowledgement not confirmed","Existing closed amount changed after save",
                 "Saved service row not unique","Saved row values unverified","Saved service identity not verified",
                 "Closing history changed before closing","Closing button not verified","Unexpected open dialog",
