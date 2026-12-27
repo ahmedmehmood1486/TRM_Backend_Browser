@@ -16,10 +16,10 @@ from urllib.parse import parse_qsl, urlparse, urljoin
 from trm_browser import BrowserManager
 from closing_scan import (
     ORIGIN, HOSTS, DATE, SUBMIT, TRIGGER, READ_ACTION_SURFACE, OTHERS_DRAFT_DOM,
-    inspect, money, others_preview_plan, result_for, handle_read_only_route
+    inspect, money, norm, others_preview_plan, result_for, handle_read_only_route
 )
 
-VERSION="closing-live-pilot-v1"
+VERSION="closing-live-group-v2"
 
 def valid_url(url,folder,allow_ajax=False):
     try:
@@ -295,6 +295,51 @@ async def populate_draft(page,row,job,plan):
         raise ValueError("Save form not verified")
     return snapshot
 
+async def verify_group_predecessors(page, job, raw, before):
+    """Require every earlier independent closing to have a unique verified
+    service identity and record receipt. No inference from totals alone."""
+    plan=job["plan"]
+    prior=job.get("prior_group_jobs")
+    sequence=plan.get("group_sequence")
+    size=plan.get("group_size")
+    if (type(sequence) is not int or type(size) is not int
+            or not 1<=sequence<=size<=10 or not isinstance(prior,list)
+            or len(prior)!=sequence-1 or not isinstance(before,list)):
+        raise ValueError("Sequential group history incomplete")
+    receipts={r["record_number"]:r for r in before}
+    if len(receipts)!=len(before):
+        raise ValueError("Ambiguous closing history")
+    seen_keys=set()
+    seen_records=set()
+    matched=0
+    net=money("0.00")
+    for n,item in enumerate(prior,1):
+        p=item["plan"]
+        if (p.get("repeat_group_id")!=plan["repeat_group_id"]
+                or p.get("group_sequence")!=n or p.get("group_size")!=size
+                or not isinstance(item.get("service_key"),str)
+                or not re.fullmatch(r"[0-9]{1,20}",item["service_key"])
+                or not item.get("record_number")
+                or item["service_key"] in seen_keys or item["record_number"] in seen_records):
+            raise ValueError("Previous group identity invalid")
+        seen_keys.add(item["service_key"])
+        seen_records.add(item["record_number"])
+        rec=receipts.get(item["record_number"])
+        if not amounts_match(rec,p) or not closing_date_matches(rec["date"],p["closing_date"]):
+            raise ValueError("Previous closing receipt no longer verified")
+        service=await page.evaluate(FIND_SERVICE,{"invoice":item["supplier_invoice"],
+            "supplier":job["supplier"],"key":item["service_key"],"locked":True})
+        if not amounts_match(service,p):
+            raise ValueError("Previous locked service no longer verified")
+        if norm(item["supplier_invoice"])==norm(job["row"]["supplier_invoice"]):
+            matched+=1
+            net+=money(p["buying"])
+    if net!=money(plan["net_existing"]) or net+money(plan["buying"])!=money(plan["net_after"]):
+        raise ValueError("Sequential net amounts differ")
+    if sum(len(v.get("matched_locked",[])) for v in raw.get("sections",{}).values())!=matched:
+        raise ValueError("Unexpected matching historical service")
+    return seen_keys
+
 async def process_live(queue,job,browser):
     row=job["row"];approved=job["plan"];folder=row["folder"]
     if not re.fullmatch(r"[0-9]{1,30}",folder):raise ValueError("Invalid folder")
@@ -305,16 +350,21 @@ async def process_live(queue,job,browser):
         if page.context.service_workers:raise ValueError("Service worker prevents safe routing")
         await page.route("**/*",guard.route)
         raw=await fresh(page,row,job)
-        plan=others_preview_plan(row,raw)
+        group=bool(approved.get("repeat_group_id"))
+        plan=(others_preview_plan(row,raw,group_net=approved["net_existing"])
+              if group else others_preview_plan(row,raw))
         d=result_for(row,raw)["details"]
+        balance=money(d["available_balance_observed"])
         if (not plan or plan["loss_approval_required"] or not amounts_match(plan,approved)
             or plan["base_currency"]!=approved["base_currency"] or raw["booked_by"]!=approved["salesperson"]
             or money(d["target_in_base"])!=money(approved["target"])
             or money(d["verified_net_buying"])!=money(approved["net_existing"])
-            or money(d["available_balance_observed"])!=money(approved["available_balance"])):
+            or (balance < money(approved["remaining_total"]) if group
+                else balance!=money(approved["available_balance"]))):
             raise ValueError("Fresh calculation differs from approval")
         before=await page.evaluate(RECORDS)
         if not isinstance(before,list):raise ValueError("Closing record history not verified")
+        prior_keys=await verify_group_predecessors(page,job,raw,before) if group else set()
         guard.phase="offline";await page.context.set_offline(True)
         snapshot=await populate_draft(page,row,job,plan)
         # The following durable intent authorizes at most one exact save POST.
@@ -338,7 +388,7 @@ async def process_live(queue,job,browser):
         service=await page.evaluate(FIND_SERVICE,req)
         if not amounts_match(service,plan):raise ValueError("Saved row values unverified")
         key=service["key"]
-        if not re.fullmatch(r"[0-9]{1,20}",key):raise ValueError("Saved service identity not verified")
+        if not re.fullmatch(r"[0-9]{1,20}",key) or key in prior_keys:raise ValueError("Saved service identity not verified")
         if await page.evaluate(RECORDS)!=before:raise ValueError("Closing history changed before closing")
         await stage(queue,job,"saved",key)
         # Open and prepare closing while offline. No uncontrolled request may post.
@@ -366,7 +416,7 @@ async def process_live(queue,job,browser):
         raw=await fresh(page,row,job)
         check=result_for(row,raw)["details"]
         locked=await page.evaluate(FIND_SERVICE,dict(req,key=key,locked=True))
-        if not amounts_match(locked,plan) or money(check["verified_net_buying"])!=money(approved["target"]):
+        if not amounts_match(locked,plan) or money(check["verified_net_buying"])!=money(approved.get("net_after",approved["target"])):
             raise ValueError("Locked service or net buying not verified")
         number=verify_new_record(before,await page.evaluate(RECORDS),approved)
         if not number:raise ValueError("New closing record not uniquely verified")
@@ -396,8 +446,23 @@ async def run_live_if_pending(queue,env,invoice_enabled):
             status=await browser.login(env["TRM_USERNAME"],env["TRM_PASSWORD"])
             if not status.get("connected"):raise ValueError("TRM login not verified")
             await queue.heartbeat("authenticated",invoice_enabled)
-            result=await process_live(queue,job,browser)
-            print(VERSION+": "+result,flush=True)
+            # A successful group step may release its successor. Process
+            # those serially in the same authenticated browser, stop on any
+            # failed or uncertain step. Single-row jobs retain prior behaviour.
+            while True:
+                result=await process_live(queue,job,browser)
+                print(VERSION+": "+result,flush=True)
+                p=job["plan"]
+                if (result!="created" or not p.get("repeat_group_id")
+                        or p["group_sequence"]>=p["group_size"]):
+                    break
+                next_job=await queue.call("spms_trm_closing_live_claim")
+                if next_job is None:
+                    break
+                job=next_job
+                if (job["plan"].get("repeat_group_id")!=p["repeat_group_id"]
+                        or job["plan"].get("group_sequence")!=p["group_sequence"]+1):
+                    raise ValueError("Unexpected sequential claim")
         except Exception:
             # If processing reached an intent, do not overwrite that status.
             # SQL accepts needs_review only while verifying.
