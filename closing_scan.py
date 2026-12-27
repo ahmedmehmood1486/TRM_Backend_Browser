@@ -1155,8 +1155,30 @@ SERVICE_DRAFT_DOM = r"""(req) => {
   if(req.section==='visa'&&(!oldRef||oldRef.includes(' / ')))return out('visa_reference_already_annotated');
   const reference=req.section==='visa'?oldRef+' / '+invoice:invoice;
   if(f.reference.maxLength>=0&&reference.length>f.reference.maxLength)return out('invoice_reference_too_long');
-  const matches=[...f.supplier.options].filter(o=>!o.disabled&&clean(o.value)&&norm(o.textContent)===norm(req.supplier));
-  if(matches.length!==1)return out('exact_supplier_not_available',{exact_supplier_matches:matches.length});
+  const exactOptions=e=>[...e.options].filter(o=>norm(o.textContent)===norm(req.supplier));
+  const usableOptions=e=>exactOptions(e).filter(o=>!o.disabled&&clean(o.value));
+  const distinctValues=a=>new Set(a.map(o=>o.value)).size;
+  const matches=usableOptions(f.supplier);
+  // Duplicate option elements with the *same* exact label and internal
+  // value still designate one supplier. Different IDs remain ambiguous.
+  if(distinctValues(matches)!==1){
+    const words=norm(req.supplier).split(' ').filter(w=>w.length>=3&&
+      !['TRANSPORT','TRAVEL','TRAVELS','TOURS','TOUR','HOTEL','HOTELS','LTD','LIMITED','COMPANY','INTERNATIONAL','PRIVATE'].includes(w));
+    const check=(r,i)=>{
+      const e=ctl(cell(r,['SUPPLIER']));
+      if(e?.tagName!=='SELECT')return {eligible_row:i+1,select_found:false};
+      const exact=exactOptions(e),usable=usableOptions(e);
+      const similar=[...new Set([...e.options].map(o=>clean(o.textContent)).filter(x=>
+         words.some(w=>norm(x).includes(w))))].slice(0,6).map(x=>x.slice(0,120));
+      return {eligible_row:i+1,table_row_ordinal:rows.indexOf(r)+1,select_found:true,
+        selected_supplier:supplierLabel(e).slice(0,200),option_count:e.options.length,
+        exact_label_count:exact.length,usable_exact_count:usable.length,
+        distinct_exact_suppliers:distinctValues(usable),similar_supplier_labels:similar};
+    };
+    return out('exact_supplier_not_available',{candidate_key:key,section:req.section,
+      candidate_ordinal:rows.indexOf(row)+1,exact_supplier_matches:matches.length,
+      supplier_diagnostic:{selected:check(row,offset),eligible_rows:eligible.slice(0,10).map(check)}});
+  }
   const before=getAmounts(f);
   if(Object.values(before).some(v=>v===null))return out('existing_amounts_unverified');
   const controls=pairs(form);
@@ -1175,17 +1197,42 @@ SERVICE_DRAFT_DOM = r"""(req) => {
  if(!state||state.section!==req.section||!eligible.includes(state.row)||state.row!==eligible[req.offset??0])
    return out('service_candidate_changed');
  const f=state.fields;
- const unchanged=()=>{
-  const current=pairs(state.form);
-  if(current.length!==state.baseline.length)return false;
-  return state.baseline.every(o=>{
-    if(!current.includes(o.e))return false;
+ const difference=()=>{
+  const current=pairs(state.form),found=[];
+  const name=v=>clean(v).replace(/\[\d+\]/g,'[ROW_ID]').replace(/\d{5,}/g,'[ID]').slice(0,140);
+  const describe=(e,before,after,kind)=>{
+    const n=e.name||'';
+    const parent=e.closest('tr');
+    const financial=/(?:amount|payable|total|commission|selling|balance|buying|vat|fare|tax|rate|sell)/i.test(n+' '+(e.id||'')+' '+(e.className||''));
+    const d={name:name(n),id:name(e.id),class_name:name(e.className),tag:String(e.tagName||'').toLowerCase(),
+      type:e.getAttribute?.('type')||null,kind,read_only:Boolean(e.readOnly),disabled:Boolean(e.disabled),
+      scope:state.allowed.includes(e)?'approved_control':
+        parent===state.row?'same_service_row':parent?'other_table_row':'outside_service_table'};
+    if(before&&after){
+      d.changes=['name','value','checked','disabled','read_only'].filter((_,i)=>before[i]!==after[i]);
+      if(financial&&d.changes.includes('value')){
+         d.before_amount=amount({value:before[1]});
+         d.after_amount=amount({value:after[1]});
+      }
+    }
+    return d;
+  };
+  for(const o of state.baseline){
+    if(!current.includes(o.e)){found.push(describe(o.e,o.sig,null,'removed'));continue;}
     const now=signature(o.e);
-    if(state.allowed.includes(o.e))return now[0]===o.sig[0]&&now[2]===o.sig[2]&&now[3]===o.sig[3]&&now[4]===o.sig[4];
-    return JSON.stringify(now)===JSON.stringify(o.sig);
-  });
+    const dif=now.some((v,i)=>v!==o.sig[i]&&!(i===1&&state.allowed.includes(o.e)));
+    if(dif)found.push(describe(o.e,o.sig,now,'changed'));
+  }
+  const original=new Set(state.baseline.map(o=>o.e));
+  for(const e of current)if(!original.has(e))found.push(describe(e,null,null,'added'));
+  return found;
  };
- if(!unchanged())return out('unrelated_fields_changed');
+ const differences=difference();
+ if(differences.length)return out('unrelated_fields_changed',{
+    failed_command:req.command,changed_control_count:differences.length,
+    changed_controls:differences.slice(0,18),changed_controls_truncated:differences.length>18
+ });
+ const unchanged=()=>difference().length===0;
  const p=req.plan||{};
  if(!/^[0-9]{1,12}\.\d{2}$/.test(p.buying||'')||!/^[0-9]{1,12}\.\d{2}$/.test(p.selling||'')||
    !/^-?[0-9]{1,12}\.\d{2}$/.test(p.commission||'')||
@@ -1421,7 +1468,7 @@ async def prepare_existing_service(page,row,job,plan,section,offset=0,approved=N
 
 
 async def probe_existing_service(page,row,job,raw,repeated_folder=False,offset=0):
-    report={"version":SERVICE_DRAFT_VERSION,"status":"not_applicable","can_post":False,
+    report={"version":SERVICE_DRAFT_VERSION,"diagnostic_version":"service-diagnostic-v2","status":"not_applicable","can_post":False,
             "save_attempted":False,"shared_folder_probe":bool(repeated_folder)}
     # Current live group authorizer supports existing Visa/Transport rows.
     if not repeated_folder:return report
