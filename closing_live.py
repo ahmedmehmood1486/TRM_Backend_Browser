@@ -16,10 +16,11 @@ from urllib.parse import parse_qsl, urlparse, urljoin
 from trm_browser import BrowserManager
 from closing_scan import (
     ORIGIN, HOSTS, DATE, SUBMIT, TRIGGER, READ_ACTION_SURFACE, OTHERS_DRAFT_DOM,
-    inspect, money, norm, others_preview_plan, result_for, handle_read_only_route
+    inspect, money, norm, others_preview_plan, result_for, handle_read_only_route,
+    prepare_existing_service, service_hash
 )
 
-VERSION="closing-live-group-v2"
+VERSION="closing-live-group-v3-services"
 
 def valid_url(url,folder,allow_ajax=False):
     try:
@@ -132,13 +133,21 @@ FORM_BASELINE=r"""() => {
 }"""
 
 SAVE_FORM=r"""() => {
- const st=window.__spmsOthersDraftV1, b=document.querySelector('button#submitHandle[name="folderData"]');
+ const existing=window.__spmsServiceDraftV1,st=existing||window.__spmsOthersDraftV1;
+ const b=document.querySelector('button#submitHandle[name="folderData"]');
  const visible=e=>e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible';
- if(!st?.prepared||!st?.newRow||!visible(b)||b.disabled||b.type!=='submit'||!b.form||
-     b.form.method.toLowerCase()!=='post'||!b.form.contains(st.newRow))return null;
+ if(!st||!visible(b)||b.disabled||b.type!=='submit'||!b.form||b.form.method.toLowerCase()!=='post')return null;
+ if(existing?(!existing.verified||!b.form.contains(existing.row)):(!st.prepared||!b.form.contains(st.newRow)))return null;
  const form=b.form, baseline=window.__spmsLiveFormBaseline;
+ const allowed=existing?existing.allowed:[];
+ if(existing){
+   const current=[...form.querySelectorAll('input[name],select[name],textarea[name]')];
+   if(current.length!==baseline?.controls.length||existing.form!==form||
+     allowed.some((e,i)=>JSON.stringify([e.name,e.value,Boolean(e.checked),Boolean(e.disabled),Boolean(e.readOnly)])!==JSON.stringify(existing.verifiedSignatures?.[i])))return null;
+ }
  if(!baseline||baseline.form!==form||baseline.controls.some(o=>
-    !form.contains(o.element)||o.element.name!==o.name||o.element.value!==o.value||
+    !form.contains(o.element)||o.element.name!==o.name||
+    (!allowed.includes(o.element)&&o.element.value!==o.value)||
     o.element.checked!==o.checked||o.element.disabled!==o.disabled||o.element.readOnly!==o.readOnly))return null;
  const clean=fd=>{const pairs=[];for(const [k,v] of fd.entries()){
     if(typeof v==='string')pairs.push([k,v.replace(/\r?\n/g,'\r\n')]);
@@ -159,6 +168,33 @@ FIND_SERVICE=r"""req => {
  const visible=e=>Boolean(e&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible');
  const wanted=['X','DESCRIPTION','QTY','RATE','PAYABLE','VAT','TOTAL','COMM.','SELL','SUPPLIER'];
  const headers=t=>[...t.querySelectorAll('thead tr:last-child th')].map(c=>norm(c.innerText).replace(/\*/g,'').trim().replace(/^SUPLIER$/,'SUPPLIER'));
+ if(['visa','transport'].includes(req.section)){
+   const visa=req.section==='visa',prefix=visa?'v':'tr';
+   const required=visa?['PAX','COUNTRY','VISA TYPE','TOTAL']:['VEHICLE TYPE','STATUS','TOTAL'];
+   if(!/^[0-9]{1,20}$/.test(req.key||''))return null;
+   const ts=[...document.querySelectorAll('table')].filter(t=>visible(t)&&required.every(k=>headers(t).includes(k)));
+   if(ts.length!==1)return null;
+   const h=headers(ts[0]),matched=[];
+   const text=c=>{const a=[...(c?.querySelectorAll('input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]),select,textarea')||[])].filter(visible);
+       if(a.length>1)return null;
+       const e=a[0];return clean(e?(e.tagName==='SELECT'?e.selectedOptions[0]?.textContent:e.value):c?.innerText);};
+   for(const row of [...ts[0].tBodies].flatMap(b=>[...b.rows]).filter(visible)){
+     if(row.cells.length!==h.length)continue;
+     const names=[...row.querySelectorAll('input[name],select[name],textarea[name]')].map(e=>e.name);
+     if(!names.some(n=>n.startsWith(prefix+'['+req.key+'][')))continue;
+     const ids=new Set(names.map(n=>n.match(new RegExp('^'+prefix+'\\[([0-9]{1,20})\\]\\['))?.[1]).filter(Boolean));
+     if(ids.size!==1) return null;
+     const locked=Boolean(row.querySelector('.lockedEntry,.ti-lock-check,[title="Item is Closed and Locked"]'));
+     if(locked!==req.locked)continue;
+     const get=(...k)=>text(row.cells[h.findIndex(x=>k.includes(x))]);
+     const reference=norm(get(visa?'PAX':'STATUS'));
+     if(norm(get('SUPPLIER'))!==norm(req.supplier)||
+        (visa?!reference.endsWith(' / '+norm(req.invoice)):reference!==norm(req.invoice)))continue;
+     matched.push({key:req.key,buying:get('TOTAL'),selling:get('SELL','SELLING'),commission:get('COMM.'),
+        payable:get('PAYABLE'),vat:get('VAT'),reference_normalized:reference});
+   }
+   return matched.length===1?matched[0]:null;
+ }
  const tables=[...document.querySelectorAll('table')].filter(t=>visible(t)&&JSON.stringify(headers(t))===JSON.stringify(wanted));
  if(tables.length!==1)return null;
  const ctl=c=>{const a=[...c.querySelectorAll('input:not([type=hidden]):not([type=button]):not([type=submit]),select,textarea')].filter(visible);return a.length===1?a[0]:null};
@@ -204,12 +240,16 @@ SELECT_DIALOG=r"""req => {
  if(all.some(e=>e.checked))return null;
  const matching=[];
  for(const e of all.filter(visible)){
-   if(!new RegExp('^[A-Za-z_]+\\['+req.key+'\\]$').test(e.name)||e.disabled)continue;
+   const existing=['visa','transport'].includes(req.section);
+   if((existing?e.name!==req.section+'['+req.key+']':!new RegExp('^[A-Za-z_]+\\['+req.key+'\\]$').test(e.name))||e.disabled)continue;
    const row=e.closest('tr'),table=e.closest('table');
    const h=[...(table?.querySelectorAll('thead tr:last-child th')||[])].map(c=>norm(c.innerText).replace(/\*/g,'').trim().replace(/^SUPLIER$/,'SUPPLIER'));
    const get=(...k)=>clean(row?.cells[h.findIndex(x=>k.includes(x))]?.innerText);
-   if(!h.includes('DESCRIPTION')||norm(get('DESCRIPTION'))!==norm(req.invoice)||
-      norm(get('SUPPLIER'))!==norm(req.supplier))continue;
+   if(norm(get('SUPPLIER'))!==norm(req.supplier))continue;
+   if(existing){
+     const required=req.section==='visa'?['PAX','COUNTRY','TYPE']:['DESCRIPTION','FROM','TO','VEHICLE TYPE'];
+     if(!required.every(k=>h.includes(k)))continue;
+   }else if(!h.includes('DESCRIPTION')||norm(get('DESCRIPTION'))!==norm(req.invoice))continue;
    matching.push({e,buying:get('BUYING'),selling:get('SELL','SELLING'),commission:get('COMMISSION','COMM.')});
  }
  if(matching.length!==1)return null;
@@ -276,6 +316,17 @@ async def fresh(page,row,job):
     return raw
 
 async def populate_draft(page,row,job,plan):
+    approved=job["plan"]
+    section=approved.get("service_section")
+    if section in ("visa","transport"):
+        if await page.evaluate(FORM_BASELINE) is not True:raise ValueError("Original form not verified")
+        prepared=await prepare_existing_service(page,row,job,plan,section,approved=approved)
+        if prepared.get("status")!="draft_values_verified" or prepared.get("candidate_key")!=approved["service_key"]:
+            raise ValueError("Approved existing service draft did not verify")
+        snapshot=await page.evaluate(SAVE_FORM)
+        if not isinstance(snapshot,dict) or not valid_url(snapshot.get("action",""),row["folder"],True):
+            raise ValueError("Existing-service save form not verified")
+        return snapshot
     req={"folder":row["folder"],"invoice":row["supplier_invoice"],"supplier":job["supplier"],"plan":plan}
     trigger=page.locator("button:visible").filter(has_text=re.compile(r"^\s*Add More Others\s*$",re.I))
     if await trigger.count()!=1 or not await trigger.is_enabled():raise ValueError("Add Others not verified")
@@ -294,6 +345,17 @@ async def populate_draft(page,row,job,plan):
     if not isinstance(snapshot,dict) or not valid_url(snapshot.get("action",""),row["folder"],True):
         raise ValueError("Save form not verified")
     return snapshot
+
+def persisted_service_matches(service,plan):
+    if not amounts_match(service,plan):return False
+    if plan.get("service_section") in ("visa","transport"):
+        try:
+            return (service_hash(service.get("reference_normalized"))==plan["expected_reference_hash"]
+                    and money(service["payable"])==money(plan["buying"])
+                    and money(service["vat"])==money("0.00"))
+        except (ValueError,TypeError,KeyError,ArithmeticError):return False
+    return True
+
 
 async def verify_group_predecessors(page, job, raw, before):
     """Require every earlier independent closing to have a unique verified
@@ -320,16 +382,17 @@ async def verify_group_predecessors(page, job, raw, before):
                 or not isinstance(item.get("service_key"),str)
                 or not re.fullmatch(r"[0-9]{1,20}",item["service_key"])
                 or not item.get("record_number")
-                or item["service_key"] in seen_keys or item["record_number"] in seen_records):
+                or (p.get("service_section","others"),item["service_key"]) in seen_keys or item["record_number"] in seen_records):
             raise ValueError("Previous group identity invalid")
-        seen_keys.add(item["service_key"])
+        seen_keys.add((p.get("service_section","others"),item["service_key"]))
         seen_records.add(item["record_number"])
         rec=receipts.get(item["record_number"])
         if not amounts_match(rec,p) or not closing_date_matches(rec["date"],p["closing_date"]):
             raise ValueError("Previous closing receipt no longer verified")
         service=await page.evaluate(FIND_SERVICE,{"invoice":item["supplier_invoice"],
-            "supplier":job["supplier"],"key":item["service_key"],"locked":True})
-        if not amounts_match(service,p):
+            "supplier":job["supplier"],"key":item["service_key"],"locked":True,
+            "section":p.get("service_section","others")})
+        if not persisted_service_matches(service,p):
             raise ValueError("Previous locked service no longer verified")
         if norm(item["supplier_invoice"])==norm(job["row"]["supplier_invoice"]):
             matched+=1
@@ -351,7 +414,10 @@ async def process_live(queue,job,browser):
         await page.route("**/*",guard.route)
         raw=await fresh(page,row,job)
         group=bool(approved.get("repeat_group_id"))
-        plan=(others_preview_plan(row,raw,group_net=approved["net_existing"])
+        section=approved.get("service_section","others")
+        is_existing=section in ("visa","transport")
+        if is_existing and not group:raise ValueError("Existing service requires explicit group approval")
+        plan=(others_preview_plan(row,raw,group_net=approved["net_existing"],existing_service=is_existing)
               if group else others_preview_plan(row,raw))
         d=result_for(row,raw)["details"]
         balance=money(d["available_balance_observed"])
@@ -382,13 +448,15 @@ async def process_live(queue,job,browser):
         check=result_for(row,raw)["details"]
         if money(check["verified_net_buying"])!=money(approved["net_existing"]):
             raise ValueError("Existing closed amount changed after save")
-        if raw.get("sections",{}).get("others",{}).get("matched_unlocked")!=1:
-            raise ValueError("Saved Others row not unique")
-        req={"invoice":row["supplier_invoice"],"supplier":job["supplier"],"locked":False}
+        if raw.get("sections",{}).get(section,{}).get("matched_unlocked")!=1:
+            raise ValueError("Saved service row not unique")
+        req={"invoice":row["supplier_invoice"],"supplier":job["supplier"],"locked":False,"section":section}
+        if is_existing:req["key"]=approved["service_key"]
         service=await page.evaluate(FIND_SERVICE,req)
-        if not amounts_match(service,plan):raise ValueError("Saved row values unverified")
+        if not persisted_service_matches(service,approved):raise ValueError("Saved row values unverified")
         key=service["key"]
-        if not re.fullmatch(r"[0-9]{1,20}",key) or key in prior_keys:raise ValueError("Saved service identity not verified")
+        if (not re.fullmatch(r"[0-9]{1,20}",key) or (section,key) in prior_keys
+                or is_existing and key!=approved["service_key"]):raise ValueError("Saved service identity not verified")
         if await page.evaluate(RECORDS)!=before:raise ValueError("Closing history changed before closing")
         await stage(queue,job,"saved",key)
         # Open and prepare closing while offline. No uncontrolled request may post.
@@ -416,7 +484,7 @@ async def process_live(queue,job,browser):
         raw=await fresh(page,row,job)
         check=result_for(row,raw)["details"]
         locked=await page.evaluate(FIND_SERVICE,dict(req,key=key,locked=True))
-        if not amounts_match(locked,plan) or money(check["verified_net_buying"])!=money(approved.get("net_after",approved["target"])):
+        if not persisted_service_matches(locked,approved) or money(check["verified_net_buying"])!=money(approved.get("net_after",approved["target"])):
             raise ValueError("Locked service or net buying not verified")
         number=verify_new_record(before,await page.evaluate(RECORDS),approved)
         if not number:raise ValueError("New closing record not uniquely verified")
