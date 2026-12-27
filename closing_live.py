@@ -160,7 +160,25 @@ SAVE_FORM=r"""() => {
  for(const e of Object.values(st.fields||{})){
    if(!e.name||e.form!==form||e.disabled||!f.some(([k,v])=>k===e.name&&v===e.value))return null;
  }
- return {action:form.action,forms:[f,g]};
+
+ // TRM contains a field named "action" which shadows form.action.
+ // Read the actual native form submission URL.
+
+ if (
+     b.hasAttribute('formaction') ||
+     b.hasAttribute('formmethod')
+ ) return null;
+
+ const action = Object.getOwnPropertyDescriptor(
+     HTMLFormElement.prototype,
+     'action'
+ ).get.call(form);
+
+ return {
+     action: action,
+     forms: [f, g]
+ };
+
 }"""
 
 FIND_SERVICE=r"""req => {
