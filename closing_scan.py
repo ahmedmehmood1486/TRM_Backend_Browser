@@ -666,7 +666,9 @@ def result_for(row, raw, repeated=False):
     elif other.get("status") not in (None, "not_applicable"):
         result["message"] += " Others draft needs review; not saved."
     sp=details.get("service_draft_preflight",{})
-    if sp.get("status")=="draft_values_verified":
+    if sp.get('status')=='saved_values_verified':
+        result['message']='Saved service and receipt history verified. Group approval required. No booking edits.'
+    elif sp.get("status")=="draft_values_verified":
         result["message"] += " Existing "+str(sp.get("section"))+" row verified offline; not saved."
     elif sp.get("status") not in (None,"not_applicable"):
         result["message"] += " Existing-service draft needs review; not saved."
@@ -1552,11 +1554,57 @@ async def prepare_existing_service(page,row,job,plan,section,offset=0,approved=N
     return dict(meta,**await cmd("verify"))
 
 
+
+async def inspect_saved_service(page,row,job,raw,report,section):
+    """Inspect persisted values only. Never edit a previously linked service."""
+    from closing_live import FIND_SERVICE, RECORDS, amounts_match
+    out=dict(report,section=section,status='saved_history_unverified',saved_only=True)
+    d=result_for(row,raw,False)['details']
+    h=d['credit_history']
+    sections=raw['sections']
+    if (not raw.get('booked_by') or not norm(job.get('supplier')) or not norm(row.get('supplier_invoice'))
+        or d.get('historical_credit_notes_verified') is not True or h['status']!='history_verified'
+        or h['matched_reference_records']!=0 or money(h['observed_matched_credit_buying'])!=0
+        or money(d['verified_net_buying'])!=0 or sections[section]['matched_unlocked']!=1
+        or any(v['ambiguous'] or v['matched_locked'] or v['matched_unlocked']!=int(k in ('visa','transport'))
+               for k,v in sections.items()) or not {'visa','transport'}.issubset(sections)):
+        return out
+    amount=money(d['target_in_base'])
+    if amount<=0 or money(d['available_balance_observed'])<amount:
+        return dict(out,status='saved_balance_insufficient')
+    plan=dict(buying=str(amount),selling=str(amount),commission='0.00',base_currency=BASES[raw['prefix']],loss_approval_required=False)
+    prefix='v' if section=='visa' else 'tr'
+    candidates=await page.evaluate(r"""prefix=>[...document.querySelectorAll('select[name]')].flatMap(e=>{
+        const m=e.name.match(/^(v|tr)\[([0-9]{1,20})\]\[supplier\]$/);
+        return m&&m[1]===prefix&&e.selectedOptions.length===1&&e.getClientRects().length&&
+          e.closest('tr')?.querySelector('button.removeRowRecord,button.removeRow,button.bg-danger')?[[m[2],e.value]]:[]})""",prefix)
+    if not 1<=len(candidates)<=100:return dict(out,status='saved_controls_unverified')
+    matches=[]
+    for key,sid in candidates:
+        if not re.fullmatch('[0-9]{1,20}',sid):continue
+        req=dict(section=section,key=key,supplier=job['supplier'],invoice=row['supplier_invoice'],locked=False,approved_supplier_id=sid)
+        data=await page.evaluate(FIND_SERVICE,req)
+        if data:matches.append((key,sid,data))
+    if len(matches)!=1:return dict(out,status='saved_identity_unverified')
+    key,sid,data=matches[0]
+    if not amounts_match(data,plan) or money(data['payable'])!=amount or money(data['vat'])!=0:
+        return dict(out,status='saved_amounts_differ')
+    records=await page.evaluate(RECORDS)
+    if not isinstance(records,list) or len(records)>100 or len({r['record_number'] for r in records})!=len(records):return out
+    if any(money(r['buying'])==amount for r in records):return dict(out,status='possible_prior_receipt')
+    return dict(out,status='saved_values_verified',candidate_key=key,selected_supplier_id=sid,
+        candidate_hash=service_hash(json.dumps([sid,data],sort_keys=True)),expected_reference_hash=service_hash(data['reference_normalized']),
+        reference_verified=True,supplier_verified=True,unrelated_fields_unchanged=True,planned_amounts=plan,
+        baseline_receipts=sorted(r['record_number'] for r in records))
+
 async def probe_existing_service(page,row,job,raw,repeated_folder=False,offset=0):
     report={"version":SERVICE_DRAFT_VERSION,"diagnostic_version":"service-diagnostic-v3","status":"not_applicable","can_post":False,
             "save_attempted":False,"shared_folder_probe":bool(repeated_folder)}
     # Current live group authorizer supports existing Visa/Transport rows.
     if not repeated_folder:return report
+    target=selected_service_section(row.get('payment_for'))
+    if target and raw.get('sections',{}).get(target,{}).get('matched_unlocked'):
+        return await inspect_saved_service(page,row,job,raw,report,target)
     plan=others_preview_plan(row,raw,repeated_folder=True,existing_service=True)
     if plan is None:return report
     section=raw["action_surface"]["target_section"]
@@ -1755,4 +1803,3 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
         except Exception:
             print("Closing scan outcome not recorded; lease recovery required.", flush=True)
         raise RuntimeError("Closing scan failed; sensitive browser details withheld.") from None
-
