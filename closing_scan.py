@@ -1127,6 +1127,15 @@ SERVICE_DRAFT_DOM = r"""(req) => {
  const pairs=(form)=>[...form.querySelectorAll('input[name],select[name],textarea[name]')];
  const signature=e=>[e.name,e.value,Boolean(e.checked),Boolean(e.disabled),Boolean(e.readOnly)];
  const amountFields=['payable','vat','total','commission','selling'];
+ // Only these exact, read-only folder summary controls may recalculate.
+ // Their values must track the observed delta of the selected service.
+ const summarySpecs={
+    BUYING:{name:'f[buy]',metric:'total'},
+    SELLING:{name:'f[sell]',metric:'selling'},
+    RECIEVEABLE:{name:'receivable',metric:'selling'},
+    balanceAmt:{name:'balance',metric:'selling'}
+ };
+ const cents=v=>v===null?null:Math.round(Number(v)*100);
  const getAmounts=f=>Object.fromEntries(amountFields.map(k=>[k,amount(f[k])]));
  const supplierLabel=e=>clean(e.selectedOptions[0]?.textContent);
  if(req.command==='capture'){
@@ -1158,7 +1167,11 @@ SERVICE_DRAFT_DOM = r"""(req) => {
   const exactOptions=e=>[...e.options].filter(o=>norm(o.textContent)===norm(req.supplier));
   const usableOptions=e=>exactOptions(e).filter(o=>!o.disabled&&clean(o.value));
   const distinctValues=a=>new Set(a.map(o=>o.value)).size;
-  const matches=usableOptions(f.supplier);
+  const allMatches=usableOptions(f.supplier);
+  // Optional explicitly chosen ID, restricted to the approved batch by Python.
+  // It must still be an available option bearing the exact supplier label.
+  const matches=req.approved_supplier_id
+    ?allMatches.filter(o=>o.value===req.approved_supplier_id):allMatches;
   // Duplicate option elements with the *same* exact label and internal
   // value still designate one supplier. Different IDs remain ambiguous.
   if(distinctValues(matches)!==1){
@@ -1173,7 +1186,7 @@ SERVICE_DRAFT_DOM = r"""(req) => {
       return {eligible_row:i+1,table_row_ordinal:rows.indexOf(r)+1,select_found:true,
         selected_supplier:supplierLabel(e).slice(0,200),option_count:e.options.length,
         exact_label_count:exact.length,usable_exact_count:usable.length,
-        distinct_exact_suppliers:distinctValues(usable),similar_supplier_labels:similar};
+        distinct_exact_suppliers:distinctValues(usable),exact_supplier_ids:[...new Set(usable.map(o=>o.value))],similar_supplier_labels:similar};
     };
     return out('exact_supplier_not_available',{candidate_key:key,section:req.section,
       candidate_ordinal:rows.indexOf(row)+1,exact_supplier_matches:matches.length,
@@ -1185,25 +1198,49 @@ SERVICE_DRAFT_DOM = r"""(req) => {
   if(controls.length>20000||Object.values(f).some(e=>!controls.includes(e)))return out('service_form_too_large');
   const allowed=Object.values(f);
   const baseline=controls.map(e=>({e,sig:signature(e)}));
+  const summaries=new Map();
+  for(const [id,spec] of Object.entries(summarySpecs)){
+    const matching=controls.filter(e=>e.id===id&&e.name===spec.name);
+    if(matching.length>1)return out('summary_control_not_unique');
+    const e=matching[0];
+    if(e&&e.tagName==='INPUT'&&e.getAttribute?.('type')==='text'&&e.readOnly&&!e.disabled&&
+        !e.closest('table')&&!allowed.includes(e)){
+      summaries.set(e,{id,name:spec.name,metric:spec.metric,initial:cents(amount(e))});
+    }
+  }
   // Candidate signature is hashed immediately in Python and never stored or
   // logged raw; it binds all row controls, including untouched metadata.
-  const candidateSignature=JSON.stringify([...row.querySelectorAll('input,select,textarea')].map(signature));
-  window.__spmsServiceDraftV1={row,form,fields:f,allowed,baseline,key,reference,
+  const candidateSignature=JSON.stringify({
+    original:[...row.querySelectorAll('input,select,textarea')].map(signature),
+    selected_supplier_id:matches[0].value
+  });
+  window.__spmsServiceDraftV1={row,form,fields:f,allowed,baseline,summaries,initialAmounts:before,key,reference,
      supplierValue:matches[0].value,initialReference:oldRef,section:req.section,verified:false};
   return out('captured',{candidate_key:key,section:req.section,candidate_signature:candidateSignature,
-      expected_reference_normalized:norm(reference),before_values:{supplier:supplierLabel(f.supplier),...before,
+      selected_supplier_id:matches[0].value,expected_reference_normalized:norm(reference),before_values:{supplier:supplierLabel(f.supplier),...before,
       transport_status:req.section==='transport'?oldRef.slice(0,200):null},candidate_ordinal:rows.indexOf(row)+1});
  }
  if(!state||state.section!==req.section||!eligible.includes(state.row)||state.row!==eligible[req.offset??0])
    return out('service_candidate_changed');
  const f=state.fields;
+ const verifiedSummary=(e,before,now)=>{
+  const rule=state.summaries.get(e);
+  if(!rule||e.id!==rule.id||e.name!==rule.name||e.tagName!=='INPUT'||e.getAttribute?.('type')!=='text'||!e.readOnly||e.disabled||e.closest('table')||
+      before.some((v,i)=>i!==1&&v!==now[i]))return false;
+  const initial=rule.initial;
+  const old=cents(state.initialAmounts[rule.metric]);
+  const current=cents(amount(f[rule.metric]));
+  const actual=cents(amount(e));
+  return [initial,old,current,actual].every(Number.isSafeInteger)&&
+      actual===initial+current-old;
+ };
  const difference=()=>{
   const current=pairs(state.form),found=[];
   const name=v=>clean(v).replace(/\[\d+\]/g,'[ROW_ID]').replace(/\d{5,}/g,'[ID]').slice(0,140);
   const describe=(e,before,after,kind)=>{
     const n=e.name||'';
     const parent=e.closest('tr');
-    const financial=/(?:amount|payable|total|commission|selling|balance|buying|vat|fare|tax|rate|sell)/i.test(n+' '+(e.id||'')+' '+(e.className||''));
+    const financial=/(?:amount|payable|total|commission|selling|balance|buying|vat|fare|tax|rate|sell|receivable|recieveable)/i.test(n+' '+(e.id||'')+' '+(e.className||''));
     const d={name:name(n),id:name(e.id),class_name:name(e.className),tag:String(e.tagName||'').toLowerCase(),
       type:e.getAttribute?.('type')||null,kind,read_only:Boolean(e.readOnly),disabled:Boolean(e.disabled),
       scope:state.allowed.includes(e)?'approved_control':
@@ -1221,7 +1258,7 @@ SERVICE_DRAFT_DOM = r"""(req) => {
     if(!current.includes(o.e)){found.push(describe(o.e,o.sig,null,'removed'));continue;}
     const now=signature(o.e);
     const dif=now.some((v,i)=>v!==o.sig[i]&&!(i===1&&state.allowed.includes(o.e)));
-    if(dif)found.push(describe(o.e,o.sig,now,'changed'));
+    if(dif&&!verifiedSummary(o.e,o.sig,now))found.push(describe(o.e,o.sig,now,'changed'));
   }
   const original=new Set(state.baseline.map(o=>o.e));
   for(const e of current)if(!original.has(e))found.push(describe(e,null,null,'added'));
@@ -1262,15 +1299,21 @@ SERVICE_DRAFT_DOM = r"""(req) => {
     const referenceVerified=norm(f.reference.value)===norm(state.reference);
     const ok=unchanged()&&supplierVerified&&referenceVerified&&actual.payable===p.buying&&
       actual.vat==='0.00'&&actual.total===p.buying&&actual.commission===p.commission&&actual.selling===p.selling;
-    state.verified=ok;
-    state.verifiedSignatures=ok?state.allowed.map(e=>signature(e)):null;
-    return out(ok?'draft_values_verified':'draft_values_mismatch',{candidate_key:state.key,section:req.section,
+    const summaryOk=[...state.summaries.keys()].every(e=>{
+       const o=state.baseline.find(o=>o.e===e);
+       return o&&verifiedSummary(e,o.sig,signature(e));
+    });
+    state.verified=ok&&summaryOk;
+    state.verifiedDerived=state.verified?[...state.summaries.keys()]:[];
+    state.verifiedSignatures=state.verified?[...state.allowed,...state.verifiedDerived].map(e=>signature(e)):null;
+    return out(state.verified?'draft_values_verified':ok?'summary_calculation_unverified':'draft_values_mismatch',{candidate_key:state.key,section:req.section,
         actual,reference_verified:referenceVerified,supplier_verified:supplierVerified,
-        unrelated_fields_unchanged:unchanged()});
+        unrelated_fields_unchanged:unchanged(),summary_calculations_verified:summaryOk,
+        verified_summary_controls:state.verifiedDerived.map(e=>({id:e.id,name:e.name,
+          before_amount:amount({value:state.baseline.find(o=>o.e===e).sig[1]}),after_amount:amount(e)}))});
  }
  return out('unsupported_command');
-}
-"""
+}"""
 
 OTHERS_PROBE_VERSION = "others-draft-preflight-v3"
 
@@ -1434,6 +1477,20 @@ def service_hash(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+# Only set this after an administrator verifies the correct BASMA TRANSPORT
+# master supplier ID. Empty string deliberately leaves duplicate IDs blocked.
+# This exception is scoped to the one explicitly reviewed batch and row type.
+BASMA_TRANSPORT_APPROVED_ID = ""
+
+def approved_supplier_id(row,job,section):
+    if (job.get("batch_id",job.get("id"))=="42d276a1-59a9-464f-91f4-7aa7d985c189"
+            and row.get("folder")=="123646" and norm(row.get("supplier_invoice"))=="SI-14812"
+            and norm(job.get("supplier"))=="BASMA TRANSPORT" and section=="transport"
+            and re.fullmatch(r"[0-9]{1,20}",BASMA_TRANSPORT_APPROVED_ID)):
+        return BASMA_TRANSPORT_APPROVED_ID
+    return None
+
+
 async def prepare_existing_service(page,row,job,plan,section,offset=0,approved=None):
     """Offline UI-only preparation shared by scan and live execution.
 
@@ -1442,6 +1499,8 @@ async def prepare_existing_service(page,row,job,plan,section,offset=0,approved=N
     """
     req={"folder":row["folder"],"invoice":row["supplier_invoice"],"supplier":job["supplier"],
          "section":section,"offset":offset,"plan":plan}
+    choice=approved_supplier_id(row,job,section)
+    if choice: req["approved_supplier_id"]=choice
     if approved:
         req["key"]=approved["service_key"]
     async def cmd(name):
@@ -1468,7 +1527,7 @@ async def prepare_existing_service(page,row,job,plan,section,offset=0,approved=N
 
 
 async def probe_existing_service(page,row,job,raw,repeated_folder=False,offset=0):
-    report={"version":SERVICE_DRAFT_VERSION,"diagnostic_version":"service-diagnostic-v2","status":"not_applicable","can_post":False,
+    report={"version":SERVICE_DRAFT_VERSION,"diagnostic_version":"service-diagnostic-v3","status":"not_applicable","can_post":False,
             "save_attempted":False,"shared_folder_probe":bool(repeated_folder)}
     # Current live group authorizer supports existing Visa/Transport rows.
     if not repeated_folder:return report
