@@ -20,7 +20,7 @@ from closing_scan import (approved_supplier_id,
     prepare_existing_service, service_hash
 )
 
-VERSION="closing-live-group-v5-edit-lock"
+VERSION="closing-live-group-v6-saved-services"
 
 def valid_url(url,folder,allow_ajax=False):
     try:
@@ -83,6 +83,16 @@ def matches_close(request,folder,selection):
     # Only the one selected closing item plus simple metadata. If the live
     # site uses another encoding, fail closed for operator review.
     allowed={name,"closing_date","h","folder","folder_id","folderId","folderClosing","csrf_token","_token"}
+    # TRM can serialize the three readonly modal totals with the checkbox.
+    totals={f"closing[{k}]":k for k in ("buying","selling","commission")}
+    if set(fields).intersection(totals):
+        try:
+            if any(len(fields[n])!=1 or money(fields[n][0])!=money(selection[k]) for n,k in totals.items()):
+                return False
+        except (KeyError,ValueError,ArithmeticError,TypeError):
+            return False
+        allowed.update(totals)
+    if "folderClosing" in fields and fields["folderClosing"] not in (["add-Closing"],[""]):return False
     if set(fields)-allowed or any(len(v)!=1 for v in fields.values()):return False
     return all(fields[k]==[folder] for k in ("folder","folder_id","folderId") if k in fields)
 
@@ -449,7 +459,15 @@ SELECT_DIALOG=r"""req => {
  }else return null;
  date.dispatchEvent(new Event('change',{bubbles:true}));
  if(!clean(date.value))return null;
- item.e.checked=true;item.e.dispatchEvent(new Event('change',{bubbles:true}));
+ item.e.click();
+ const scope=s[0].closest('.modal,[role="dialog"],form');
+ if(!scope||!scope.contains(item.e)||!scope.contains(date))return null;
+ for(const [k,v] of Object.entries({buying:item.buying,selling:item.selling,commission:item.commission})){
+   const inputs=[...scope.querySelectorAll('input[name="closing['+k+']"]')].filter(visible);
+   const cents=x=>{const a=clean(x).replace(/,/g,'');return /^-?\d+(?:\.\d{1,2})?$/.test(a)?Math.round(Number(a)*100):null;};
+   if(inputs.length!==1||cents(v)===null||cents(inputs[0].value)!==cents(v))return null;
+ }
+ if(date.value!==iso)return null;
  if(all.filter(e=>e.checked).length!==1||!item.e.checked)return null;
  return {checkbox_name:item.e.name,checkbox_value:item.e.value,date_value:date.value,
    other_checkbox_names:[...new Set(all.filter(e=>e!==item.e).map(e=>e.name).filter(Boolean))],
@@ -587,6 +605,37 @@ async def verify_group_predecessors(page, job, raw, before):
         raise ValueError("Unexpected matching historical service")
     return seen_keys
 
+async def saved_plan(page, job, raw, result):
+    # The recovery RPC authorizes only already-saved services. No booking edit.
+    p=job["plan"]; row=job["row"]; seq=p["group_sequence"]
+    expected={n:line for n,line in enumerate(p["saved_pair"],1)}
+    section,key,amount,net,balance=expected[seq]
+    d=result["details"]; history=d["credit_history"]
+    if (len(expected)!=2 or seq not in (1,2) or section!=("visa" if seq==1 else "transport")
+        or not re.fullmatch(r"[0-9]{1,20}",p["supplier_id"])
+        or p["service_section"]!=section or p["service_key"]!=key
+        or p["group_size"]!=2 or result.get("base_currency")!=p["base_currency"]
+        or money(amount)<=0
+        or money(p["target"])!=money(amount) or money(p["net_existing"])!=money(net)
+        or money(d["available_balance_observed"])!=money(balance)
+        or d["historical_credit_notes_verified"] is not True or history["matched_reference_records"]!=0
+        or money(history["observed_matched_credit_buying"])!=0):
+        raise ValueError("Saved booking no longer matches approval")
+    expected_open={"transport"} if seq==2 else {"visa","transport"}
+    sections=raw["sections"]
+    if not expected_open.issubset(sections) or any(
+        x["ambiguous"] or x["matched_unlocked"]!=int(k in expected_open) for k,x in sections.items()):
+        raise ValueError("Saved service row not unique")
+    for n in range(seq,3):
+        name,item,cost,_,_=expected[n]
+        data=await page.evaluate(FIND_SERVICE,dict(section=name,key=item,invoice=row["supplier_invoice"],
+            supplier=job["supplier"],locked=False,approved_supplier_id=p["supplier_id"]))
+        if (not data or data["key"]!=item or money(data["vat"])!=0 or money(data["payable"])!=money(cost)
+            or not amounts_match(data,dict(buying=cost,selling=cost,commission="0.00"))):
+            raise ValueError("Saved booking no longer matches approval")
+    return dict(base_currency=p["base_currency"],buying=amount,selling=amount,commission="0.00",loss_approval_required=False)
+
+
 async def process_live(queue,job,browser):
     row=job["row"];approved=job["plan"];folder=row["folder"]
     if not re.fullmatch(r"[0-9]{1,30}",folder):raise ValueError("Invalid folder")
@@ -596,14 +645,19 @@ async def process_live(queue,job,browser):
     try:
         if page.context.service_workers:raise ValueError("Service worker prevents safe routing")
         await page.route("**/*",guard.route)
-        raw=await fresh(page,row,job,guard)
+        saved_only=approved.get("saved_only") is True
+        raw=await fresh(page,row,job,guard,after_save=True) if saved_only else await fresh(page,row,job,guard)
         group=bool(approved.get("repeat_group_id"))
         section=approved.get("service_section","others")
         is_existing=section in ("visa","transport")
         if is_existing and not group:raise ValueError("Existing service requires explicit group approval")
-        plan=(others_preview_plan(row,raw,group_net=approved["net_existing"],existing_service=is_existing)
-              if group else others_preview_plan(row,raw))
-        d=result_for(row,raw)["details"]
+        review=result_for(row,raw)
+        d=review["details"]
+        if saved_only:
+            plan=await saved_plan(page,job,raw,review)
+        else:
+            plan=(others_preview_plan(row,raw,group_net=approved["net_existing"],existing_service=is_existing)
+                  if group else others_preview_plan(row,raw))
         balance=money(d["available_balance_observed"])
         if (not plan or plan["loss_approval_required"] or not amounts_match(plan,approved)
             or plan["base_currency"]!=approved["base_currency"] or raw["booked_by"]!=approved["salesperson"]
@@ -615,20 +669,25 @@ async def process_live(queue,job,browser):
         before=await page.evaluate(RECORDS)
         if not isinstance(before,list):raise ValueError("Closing record history not verified")
         prior_keys=await verify_group_predecessors(page,job,raw,before) if group else set()
-        guard.phase="offline";await page.context.set_offline(True)
-        snapshot=await populate_draft(page,row,job,plan)
-        # The following durable intent authorizes at most one exact save POST.
-        await stage(queue,job,"saving")
-        write_intent=True
-        guard.arm("save",snapshot);await page.context.set_offline(False)
-        await page.locator('button#submitHandle[name="folderData"]:visible').click(timeout=5000)
-        for _ in range(30):
-            if guard.accepted and guard.response_status is not None:break
-            await asyncio.sleep(.5)
-        if not guard.accepted or guard.response_status not in (200,201,302,303):
-            raise ValueError("Save acknowledgement not confirmed")
-        guard.read_mode()
-        raw=await fresh(page,row,job,guard,after_save=True)
+        if saved_only:
+            permitted={approved["baseline_receipt"]}|{str(x["record_number"]) for x in job["prior_group_jobs"]}
+            if {x["record_number"] for x in before}!=permitted:
+                raise ValueError("Receipt history changed before closing")
+        else:
+            guard.phase="offline";await page.context.set_offline(True)
+            snapshot=await populate_draft(page,row,job,plan)
+            # The following durable intent authorizes at most one exact save POST.
+            await stage(queue,job,"saving")
+            write_intent=True
+            guard.arm("save",snapshot);await page.context.set_offline(False)
+            await page.locator('button#submitHandle[name="folderData"]:visible').click(timeout=5000)
+            for _ in range(30):
+                if guard.accepted and guard.response_status is not None:break
+                await asyncio.sleep(.5)
+            if not guard.accepted or guard.response_status not in (200,201,302,303):
+                raise ValueError("Save acknowledgement not confirmed")
+            guard.read_mode()
+            raw=await fresh(page,row,job,guard,after_save=True)
         check=result_for(row,raw)["details"]
         if money(check["verified_net_buying"])!=money(approved["net_existing"]):
             raise ValueError("Existing closed amount changed after save")
@@ -637,7 +696,7 @@ async def process_live(queue,job,browser):
         req={"invoice":row["supplier_invoice"],"supplier":job["supplier"],"locked":False,"section":section}
         if is_existing:
             req["key"]=approved["service_key"]
-            choice=approved_supplier_id(row,job,section)
+            choice=approved["supplier_id"] if saved_only else approved_supplier_id(row,job,section)
             if choice:req["approved_supplier_id"]=choice
         service=await page.evaluate(FIND_SERVICE,req)
         if not persisted_service_matches(service,approved):raise ValueError("Saved row values unverified")
@@ -645,14 +704,27 @@ async def process_live(queue,job,browser):
         if (not re.fullmatch(r"[0-9]{1,20}",key) or (section,key) in prior_keys
                 or is_existing and key!=approved["service_key"]):raise ValueError("Saved service identity not verified")
         if await page.evaluate(RECORDS)!=before:raise ValueError("Closing history changed before closing")
+        if saved_only:
+            # Existing lease protocol reserves the service before marking it saved.
+            # Neither stage submits Update Record to TRM.
+            await stage(queue,job,"saving")
+            write_intent=True
         await stage(queue,job,"saved",key)
-        # Open and prepare closing while offline. No uncontrolled request may post.
+        # Check for unexpected open dialogs before activating the closing control.
         guard.phase="offline";await page.context.set_offline(True)
         trigger=page.locator(TRIGGER+":visible")
         if await trigger.count()!=1 or not await trigger.is_enabled():raise ValueError("Closing button not verified")
         if await page.locator(DATE).count() or await page.locator(SUBMIT).count():raise ValueError("Unexpected open dialog")
-        await trigger.click(timeout=3000)
-        await page.locator(SUBMIT).wait_for(state="visible",timeout=5000)
+        # Let the sliding button finish moving and load the dialog under the
+        # existing read guard. No closing POST is allowed until stage closing.
+        if hasattr(trigger,"hover"):
+            guard.read_mode()
+            await page.context.set_offline(False)
+            await trigger.hover(timeout=4000)
+            await asyncio.sleep(.55)
+        await trigger.click(timeout=5000)
+        await page.locator(SUBMIT).wait_for(state="visible",timeout=15000)
+        guard.phase="offline";await page.context.set_offline(True)
         dr=dict(req,key=key,date=approved["closing_date"])
         observed=await page.evaluate(SELECT_DIALOG,dict(dr,command="inspect"))
         if not amounts_match(observed,plan):raise ValueError("Modal row did not match saved entry")
@@ -700,6 +772,8 @@ async def process_live(queue,job,browser):
         else:
 
             allowed_errors = {
+                "Saved booking no longer matches approval","Receipt history changed before closing",
+                "Saved row values unverified","Saved service row not unique","Saved service identity not verified",
                 "Folder not verified",
                 "Original form not verified",
                 "Approved existing service draft did not verify",
