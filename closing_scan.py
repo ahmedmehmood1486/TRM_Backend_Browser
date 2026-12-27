@@ -1039,6 +1039,12 @@ OTHERS_DRAFT_DOM = r"""(request) => {
   }
   if(request.command==='fill_selling'){
     if(amount(f.selling)!==plan.selling&&writable(f.selling))set(f.selling,plan.selling);
+    // Financial field handlers may also rewrite the description. Restore
+    // the exact requested reference once, on the same new row, if needed.
+    // The next command verifies reference AND all amounts after settling.
+    if(norm(f.description.value)!==norm(request.invoice)){
+      if(!set(f.description,request.invoice))return result('reference_restore_failed',report);
+    }
     return result('selling_checked',report);
   }
   if(request.command==='verify'){
@@ -1046,19 +1052,31 @@ OTHERS_DRAFT_DOM = r"""(request) => {
     const supplierVerified=f.supplier.selectedOptions.length===1&&
       norm(f.supplier.selectedOptions[0].textContent)===norm(request.supplier)&&
       f.supplier.value===matches[0].value;
-    const referenceVerified=clean(f.description.value)===request.invoice;
+    // TRM may uppercase descriptions. Use the same full-reference
+    // comparison as the persisted-row scanner and closing dialog.
+    const actualReference=clean(f.description.value);
+    const expectedReference=clean(request.invoice);
+    const referenceVerified=Boolean(expectedReference&&
+      norm(actualReference)===norm(expectedReference));
+    const referenceMatchType=!actualReference?'missing':
+      actualReference===expectedReference?'exact':
+      referenceVerified?'case_normalized':'different';
     const ok=supplierVerified&&referenceVerified&&actual.quantity==='1.00'&&
       actual.rate===plan.buying&&actual.payable===plan.buying&&actual.vat==='0.00'&&
       actual.total===plan.buying&&actual.commission===plan.commission&&actual.selling===plan.selling;
     return result(ok?'draft_values_verified':'draft_values_mismatch',{
-      ...report,reference_verified:referenceVerified,supplier_verified:supplierVerified,actual
+      ...report,reference_verified:referenceVerified,
+      reference_match_type:referenceMatchType,
+      reference_actual:actualReference.slice(0,200),
+      reference_actual_truncated:actualReference.length>200,
+      supplier_verified:supplierVerified,actual
     });
   }
   return result('unsupported_command');
 }
 """
 
-OTHERS_PROBE_VERSION = "others-draft-preflight-v1"
+OTHERS_PROBE_VERSION = "others-draft-preflight-v2"
 
 def others_preview_plan(row, raw, repeated_folder=False):
     """Only derive a provisional positive delta from a reconciled folder."""
