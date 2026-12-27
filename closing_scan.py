@@ -1480,7 +1480,7 @@ def service_hash(value):
 # Only set this after an administrator verifies the correct BASMA TRANSPORT
 # master supplier ID. Empty string deliberately leaves duplicate IDs blocked.
 # This exception is scoped to the one explicitly reviewed batch and row type.
-BASMA_TRANSPORT_APPROVED_ID = ""
+BASMA_TRANSPORT_APPROVED_ID = "337"
 
 def approved_supplier_id(row,job,section):
     if (job.get("batch_id",job.get("id"))=="42d276a1-59a9-464f-91f4-7aa7d985c189"
