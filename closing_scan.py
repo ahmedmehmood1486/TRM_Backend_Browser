@@ -1345,7 +1345,7 @@ SERVICE_DRAFT_DOM = r"""(req) => {
 
 OTHERS_PROBE_VERSION = "others-draft-preflight-v3"
 
-def others_preview_plan(row, raw, repeated_folder=False, group_net=None, existing_service=False):
+def others_preview_plan(row, raw, repeated_folder=False, group_net=None, existing_service=False, reserved_slots=0):
     """Only derive a provisional positive delta from a reconciled folder."""
     if not isinstance(raw, dict) or not raw.get("verified"):
         return None
@@ -1368,7 +1368,12 @@ def others_preview_plan(row, raw, repeated_folder=False, group_net=None, existin
             return None
         if targets and (targets[0].get("candidate") is not None or
                         targets[0].get("unlocked_populated_rows")!=0):
-            return None
+            # Offline preview only. At posting, the original live check still
+            # requires all earlier slots to be locked before using Others.
+            count=targets[0].get("unlocked_populated_rows")
+            if not (repeated_folder and group_net is None and target in ("visa","transport")
+                    and type(count) is int and 0<count<=reserved_slots<=9):
+                return None
     sections=raw.get("sections",{})
     if not sections or any(s.get("ambiguous") or s.get("matched_unlocked")!=0
                            for s in sections.values()):
@@ -1409,7 +1414,7 @@ def others_preview_plan(row, raw, repeated_folder=False, group_net=None, existin
         return None
 
 
-async def probe_others_draft(page, row, job, raw, repeated_folder=False):
+async def probe_others_draft(page, row, job, raw, repeated_folder=False, reserved_slots=0):
     """Add and fill exactly one new row offline, then destroy the page.
 
     Never save the booking, select a closing checkbox, set the closing date,
@@ -1417,7 +1422,7 @@ async def probe_others_draft(page, row, job, raw, repeated_folder=False):
     """
     report={"version":OTHERS_PROBE_VERSION,"status":"not_applicable",
             "can_post":False,"save_attempted":False}
-    plan=others_preview_plan(row,raw,repeated_folder)
+    plan=others_preview_plan(row,raw,repeated_folder,reserved_slots=reserved_slots)
     if plan is None:
         return report
     folder=row["folder"]
@@ -1601,9 +1606,10 @@ async def probe_existing_service(page,row,job,raw,repeated_folder=False,offset=0
     report={"version":SERVICE_DRAFT_VERSION,"diagnostic_version":"service-diagnostic-v3","status":"not_applicable","can_post":False,
             "save_attempted":False,"shared_folder_probe":bool(repeated_folder)}
     # Current live group authorizer supports existing Visa/Transport rows.
-    if not repeated_folder:return report
     target=selected_service_section(row.get('payment_for'))
+    if not target:return report
     if target and raw.get('sections',{}).get(target,{}).get('matched_unlocked'):
+        if not repeated_folder:return report
         return await inspect_saved_service(page,row,job,raw,report,target)
     plan=others_preview_plan(row,raw,repeated_folder=True,existing_service=True)
     if plan is None:return report
@@ -1691,7 +1697,7 @@ async def inspect(page, row, job, include_action_surface=False, repeated_folder=
                     raw["action_surface"] = {"status": "probe_failed"}
                 try:
                     surface = raw["action_surface"]
-                    surface["others_draft_probe"] = await probe_others_draft(page,row,job,raw,repeated_folder)
+                    surface["others_draft_probe"] = await probe_others_draft(page,row,job,raw,repeated_folder,service_offset)
                 except Exception:
                     raw["action_surface"]["others_draft_probe"] = {
                         "version": OTHERS_PROBE_VERSION,
@@ -1764,7 +1770,6 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                     kind=selected_service_section(row.get("payment_for"))
                     scope=(row["folder"],kind)
                     service_offset=service_offsets[scope]
-                    if kind:service_offsets[scope]+=1
                     if asyncio.get_running_loop().time() < deadline:
                         current_folder = row["folder"]
                         lookup_stats.clear()
@@ -1777,6 +1782,11 @@ async def run_closing_scan(queue, env, invoice_posting_enabled):
                             repeated_folder=folder_counts[row["folder"]] > 1,service_offset=service_offset)
                         if isinstance(raw, dict) and raw.get("verified"):
                             raw["agent_lookup_diagnostic"] = dict(lookup_stats)
+                        # Only a verified service actually reserves a populated slot.
+                        if kind and isinstance(raw,dict) and raw.get("verified"):
+                            probe=(raw.get("action_surface") or {}).get("service_draft_probe") or {}
+                            if probe.get("status")=="draft_values_verified" and probe.get("section")==kind:
+                                service_offsets[scope]+=1
                         result = result_for(row, raw, counts[(row["folder"], norm(row["supplier_invoice"]))] > 1)
                     else:
                         result = {"row_id": row["id"], "status": "needs_review",
