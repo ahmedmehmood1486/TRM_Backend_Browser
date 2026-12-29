@@ -262,12 +262,13 @@ FORM_BASELINE=r"""() => {
  const controls=[...b.form.querySelectorAll('input[name],select[name],textarea[name]')];
  if(controls.length>20000)return false;
  window.__spmsLiveFormBaseline={form:b.form,controls:controls.map(e=>({
-    element:e,name:e.name,value:e.value,checked:e.checked,disabled:e.disabled,readOnly:e.readOnly
+    element:e,id:e.id,name:e.name,value:e.value,checked:e.checked,disabled:e.disabled,readOnly:e.readOnly,
+    summary:e.tagName==='INPUT'&&e.getAttribute('type')==='text'&&e.readOnly&&!e.disabled&&!e.closest('table')
  }))};
  return true;
 }"""
 
-SAVE_FORM=r"""() => {
+SAVE_FORM=r"""(plan) => {
  const fail=reason=>({blocked:reason});
  const existing=window.__spmsServiceDraftV1,st=existing||window.__spmsOthersDraftV1;
  if(!st)return fail('Draft state missing');
@@ -295,6 +296,34 @@ SAVE_FORM=r"""() => {
      const sig=[e.name,e.value,Boolean(e.checked),Boolean(e.disabled),Boolean(e.readOnly)];
      if(JSON.stringify(sig)!==JSON.stringify(existing.verifiedSignatures?.[i]))
        return i<existing.allowed.length?fail('Verified service field changed'):fail('Verified summary changed');
+   }
+ }
+ // A new Others service starts at zero. Only the same read-only totals
+ // as the service scanner may change, by the exact authorized delta.
+ if(!existing && plan){
+   const cents=value=>{
+     const s=String(value??'').trim();
+     if(!/^-?(?:\d{1,12}|\d{1,3}(?:,\d{3}){1,3})(?:\.\d{1,2})?$/.test(s))return null;
+     const [whole,part='']=s.replace(/,/g,'').replace(/^-/,'').split('.');
+     return (s.startsWith('-')?-1n:1n)*BigInt(whole+part.padEnd(2,'0'));
+   };
+   const buy=cents(plan.buying),sell=cents(plan.selling);
+   if(buy===null||buy<=0n||sell!==buy||cents(plan.commission)!==0n||
+      cents(st.fields?.total?.value)!==buy||cents(st.fields?.selling?.value)!==sell||
+      cents(st.fields?.commission?.value)!==0n)return fail('Others amounts changed before save');
+   for(const [id,name,delta] of [['BUYING','f[buy]',buy],['SELLING','f[sell]',sell],
+       ['COMMISSION','f[comm]',0n],['RECIEVEABLE','receivable',sell],['balanceAmt','balance',sell]]){
+     const candidates=baseline.controls.filter(o=>o.id===id&&o.name===name);
+     if(!candidates.length)continue;
+     const o=candidates[0],e=o.element;
+     if(candidates.length!==1||document.querySelectorAll('#'+id).length!==1||
+        form.querySelectorAll('[name="'+name+'"]').length!==1)return fail('Duplicate Others summary');
+     if(e.value===o.value)continue;
+     const before=cents(o.value);
+     if(!o.summary||e.id!==id||e.form!==form||e.closest('table')||e.getAttribute('type')!=='text'||
+        !e.readOnly||e.disabled||before===null||cents(e.value)!==before+delta)
+       return fail('Others summary delta not verified');
+     allowed.push(e);
    }
  }
  for(const o of baseline.controls){
@@ -332,9 +361,9 @@ _SAVE_FAILURES = frozenset(re.findall(r"fail\('([^']+)'\)", SAVE_FORM)) | {
 }
 
 
-async def verified_save_snapshot(page, folder):
+async def verified_save_snapshot(page, folder, plan=None):
     try:
-        snapshot = await page.evaluate(SAVE_FORM)
+        snapshot = await page.evaluate(SAVE_FORM, plan) if plan is not None else await page.evaluate(SAVE_FORM)
     except Exception:
         raise ValueError("Save form evaluation failed") from None
     if not isinstance(snapshot, dict):
@@ -560,7 +589,7 @@ async def populate_draft(page,row,job,plan):
         ("fill_payable","payable_checked"),("fill_commission","commission_checked"),("fill_selling","selling_checked"),
         ("verify","draft_values_verified")]:
         await command(name,expected);await asyncio.sleep(.3)
-    return await verified_save_snapshot(page, row["folder"])
+    return await verified_save_snapshot(page, row["folder"], plan)
 
 def persisted_service_matches(service,plan):
     if not amounts_match(service,plan):return False
